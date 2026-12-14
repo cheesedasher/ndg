@@ -2,7 +2,7 @@
 
 Live battery, speed and climate dashboards, battery preconditioning, a virtual engine sound, wireless Android Auto work and
 more for the Hyundai / Kia **Gen5W** infotainment unit (LG, `S5W_L`). Developed and tested on a **Hyundai Inster (EU, UNECE)**
-on head-unit software **`260128`**.
+on head-unit software **`260128`**. 
 
 ![The NDG hub: Battery page](tooling/docs/img/battery.png)
 
