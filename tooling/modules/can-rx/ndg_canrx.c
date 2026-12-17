@@ -312,15 +312,15 @@ static void decode_240710(int ifi, uint32_t id, const uint8_t *d, int len, uint6
     int prnd = (g == 0x04) ? 1 : (g == 0x08) ? 2 : (g == 0x0C) ? 3 : (g == 0x10) ? 0 : -1;
     F.prnd = prnd; F.ok_prnd = (prnd >= 0);
     return; }
-  case 0x465: {
+  case 0x465: {                        /* brake/stop flag: B7 0x04 (idle) → 0x0C (pressed/stop) */
     if (len < 8) return;
     F.brk = (d[7] & 0x08) ? 1 : 0; F.ok_brk = 1;
     return; }
-  case 0x382: {
+  case 0x382: {                        /* paired with 0x465; B5 0x10 (idle) → 0x00 (pressed) — inverted */
     if (len < 6) return;
-    F.brk = (d[5] & 0x10) ? 1 : 0; F.ok_brk = 1;
-    return; }
-  default: return;
+    F.brk = (d[5] & 0x10) ? 0 : 1; F.ok_brk = 1;
+    return; }  
+ default: return;
   }
 }
 
