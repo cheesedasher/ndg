@@ -29,7 +29,7 @@ case "$CT" in
 esac
 # a car we have no name for: its GUI type still tells the family of its head-unit pages
 [ "$CLASS" = unknown ] && [ -n "$CT" ] && case "$GUI" in 1) CLASS=newgui;; 3) CLASS=eco3;; esac
-case "$FW" in *260128) FWOK=1;; '') FWOK=-1;; *) FWOK=0;; esac
+case "$FW" in *260128|*240710) FWOK=1;; '') FWOK=-1;; *) FWOK=0;; esac
 js(){ printf '%s' "$1" | tr -d '"\\' | tr -d '[:cntrl:]'; }
 T=""; N=""; RUNS=""
 if [ -f "$CONF" ]; then
