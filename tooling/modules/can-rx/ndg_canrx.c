@@ -122,7 +122,8 @@ static const char *fname[NFLD] = { "KW","LDCW","ACW","PTCW","CLIMW","DATCW","BAT
 static double fv[NFLD]; static long ft[NFLD]; static const char *fsrc[NFLD]; static int fset[NFLD];
 static void put(int f, double v, const char *src){ fv[f]=v; ft[f]=now_ms(); fsrc[f]=src; fset[f]=1; }
 static int ok(int f){ return fset[f]; }
-
+static char car_fw[40];
+static int fw240710;
 /* 3DHigh drive power = MG1 + MG2 (AppPHEVModel adds both into pwrInstantDrivingKw) */
 static int mg[2]; static long mgt[2] = {-1,-1};
 
@@ -166,8 +167,10 @@ static void read_carconf(void){
     if (!strcmp(k,"CARTYPE")) snprintf(car_code,sizeof car_code,"%s",v);
     else if (!strcmp(k,"OPTCANDB")) snprintf(car_candb,sizeof car_candb,"%s",v);
     else if (!strcmp(k,"ECO")) snprintf(car_eco,sizeof car_eco,"%s",v);
-    else if (!strcmp(k,"CARSRC")) snprintf(car_src,sizeof car_src,"%s",v); }
+    else if (!strcmp(k,"CARSRC")) snprintf(car_src,sizeof car_src,"%s",v);
+    else if (!strcmp(k,"FW")) snprintf(car_fw,sizeof car_fw,"%s",v); } 
   fclose(f); }
+static void car_fw_eval(void){ fw240710 = car_fw[0] && strstr(car_fw, "240710") != NULL; }
 /* MICOM optCanDB ("Generation2" in dmesg) or optCanDBGen (numeric, vendor canDBGen 0/1/2/3) -> family index */
 static int candb_fam(void){
   const char *c=car_candb; if (!c[0]) return -1;
@@ -286,6 +289,41 @@ static void chg_sample(void);
 static int s10(unsigned v){ return v > 0x1ff ? (int)v - 0x400 : (int)v; }
 #define B(n) ((unsigned)((u >> (8*(n))) & 0xff))
 
+/* ---------------------------------------------------------------- 240710 (Ioniq 5 AU, NE, 3D-High) overrides */
+static void decode_240710(int ifi, uint32_t id, const uint8_t *d, int len, uint64_t u){
+  if (ifi != 0) return;
+  switch (id) {
+  case 0x0A2: {
+    if (len < 8) return;
+    for (int k = 0; k < 4; k++) F.w[k] = ((u >> (16*k)) & 0xFFFF) * 0.03125;
+    F.ok_w = 1;
+    F.spd = F.w[0]; F.ok_v = 1;
+    put(SPD1, F.spd, "240710:0A2");
+    put(SPDU1, 0, "240710:0A2");
+    return; }
+  case 0x2D8: {
+    if (len < 7) return;
+    int16_t tq = (int16_t)(d[5] | (d[6] << 8));
+    put(MOTOR_NM, tq * 0.1, "240710:2D8");
+    return; }
+  case 0x1F1: {
+    if (len < 8) return;
+    int g = d[7];
+    int prnd = (g == 0x04) ? 1 : (g == 0x08) ? 2 : (g == 0x0C) ? 3 : (g == 0x10) ? 0 : -1;
+    F.prnd = prnd; F.ok_prnd = (prnd >= 0);
+    return; }
+  case 0x465: {
+    if (len < 8) return;
+    F.brk = (d[7] & 0x08) ? 1 : 0; F.ok_brk = 1;
+    return; }
+  case 0x382: {
+    if (len < 6) return;
+    F.brk = (d[5] & 0x10) ? 1 : 0; F.ok_brk = 1;
+    return; }
+  default: return;
+  }
+}
+
 /* ---------------------------------------------------------------- the decoder */
 static void decode(int ifi, uint32_t id, int eff, const uint8_t *d, int len){
   uint64_t u=0; for (int k=0;k<8;k++) u |= (uint64_t)(k<len?d[k]:0) << (8*k);
@@ -293,7 +331,7 @@ static void decode(int ifi, uint32_t id, int eff, const uint8_t *d, int len){
   mark_family(id, eff);
   int fam = family();
   unsigned v;
-
+  if (fw240710 && !eff) decode_240710(ifi, id, d, len, u);
   /* ======================= can1 (I-CAN mirror, 10 Hz) - our decodes, CAN-INVENTORY.md s2/s5 ======================= */
   if (ifi == 1 && !eff) switch (id) {
   case 0x5F5: put(ACW1, B(2)*40, "can1:5F5"); return;                  /* E-compressor power, r=0.998 vs 0x56A (Med) */
@@ -912,7 +950,7 @@ static void handle(int i, uint32_t id, int eff, const uint8_t *d, int len){
   store(i,id,eff,d,len); rec_frame(i,id,eff,d,len); decode(i,id,eff,d,len); th_sample();
   if (i == 1 && !eff && (id == 0x200 || id == 0x201 || id == 0x202 || id == 0x394 || id == 0x4F1)){
     long t = now_ms(); if (t - g_fast_last >= 25){ g_fast_last = t; write_fast(); } } }
-static void tick(const char *state, long t){ read_srcconf(); read_carconf(); car_eval(); rec_tick(); write_state(state,t); write_all(t); adas_tick(); chg_write(0); }
+static void tick(const char *state, long t){ read_srcconf(); read_carconf(); car_fw_eval(); car_eval(); rec_tick(); write_state(state,t); write_all(t); adas_tick(); chg_write(0); }
 
 /* ---------------------------------------------------------------- capture-file parsing (replay modes) */
 static int parse_line(const char *line, long *t, int *i, uint32_t *id, int *eff, uint8_t *d, int *len){
