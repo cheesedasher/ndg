@@ -206,9 +206,9 @@ static void read_carconf(void){
     else if (!strcmp(k,"OPTCANDB")) snprintf(car_candb,sizeof car_candb,"%s",v);
     else if (!strcmp(k,"ECO")) snprintf(car_eco,sizeof car_eco,"%s",v);
     else if (!strcmp(k,"CARSRC")) snprintf(car_src,sizeof car_src,"%s",v);
-    else if (!strcmp(k,"FW")) snprintf(car_fw,sizeof car_fw,"%s",v); } 
+    else if (!strcmp(k,"FW")) snprintf(car_fw,sizeof car_fw,"%s",v); }
   fclose(f); }
-static void car_fw_eval(void){ fw240710 = car_fw[0] && strstr(car_fw, "240710") != NULL; }
+  static void car_fw_eval(void){ fw240710 = car_fw[0] && strstr(car_fw, "240710") != NULL; }
 /* MICOM optCanDB ("Generation2" in dmesg) or optCanDBGen (numeric, vendor canDBGen 0/1/2/3) -> family index */
 static int candb_fam(void){
   const char *c=car_candb; if (!c[0]) return -1;
@@ -339,37 +339,6 @@ static void chg_sample(void);
 static int s10(unsigned v){ return v > 0x1ff ? (int)v - 0x400 : (int)v; }
 #define B(n) ((unsigned)((u >> (8*(n))) & 0xff))
 
-<<<<<<< HEAD
-/* ---------------------------------------------------------------- 240710 (Ioniq 5 AU, NE, 3D-High) overrides */
-static void decode_240710(int ifi, uint32_t id, const uint8_t *d, int len, uint64_t u){
-  if (ifi != 0) return;
-  switch (id) {
-  case 0x0A2: {
-    if (len < 8) return;
-    for (int k = 0; k < 4; k++) F.w[k] = ((u >> (16*k)) & 0xFFFF) * 0.03125;
-    F.ok_w = 1;
-    F.spd = F.w[0]; F.ok_v = 1;
-    put(SPD1, F.spd, "240710:0A2");
-    put(SPDU1, 0, "240710:0A2");
-    return; }
-  case 0x465: {                        /* brake/stop flag: B7 0x04 (idle) → 0x0C (pressed/stop) */
-    if (len < 8) return;
-    F.brk = (d[7] & 0x08) ? 1 : 0; F.ok_brk = 1;
-    return; }
- default: return;
-  }
-}
-
-/* ---------------------------------------------------------------- the decoder */
-static void decode(int ifi, uint32_t id, int eff, const uint8_t *d, int len){
-  uint64_t u=0; for (int k=0;k<8;k++) u |= (uint64_t)(k<len?d[k]:0) << (8*k);
-  if (ifi > 1) return;               /* can2+ : recorded + explorer only, no decode (no RE'd meaning yet) */
-  mark_family(id, eff);
-  int fam = family();
-  unsigned v;
-  if (fw240710 && !eff) decode_240710(ifi, id, d, len, u);
-  /* ======================= can1 (I-CAN mirror, 10 Hz) - our decodes, CAN-INVENTORY.md s2/s5 ======================= */
-=======
 /* ---------------------------------------------------------------- held frames (family not known yet)
  * A frame whose decode depends on the family is HELD while neither the frames nor optCanDB tell the family: the ID is
  * flagged here and its latest bytes stay in the store; flush_held() decodes it once the family is known. */
@@ -387,15 +356,16 @@ static void pcst_3dh(const char *src){
 
 /* ---------------------------------------------------------------- the decoder
  * fam = family from the frames (optCanDB while no marker was seen). Each block below says which family it needs. */
+static void decode_240710(int ifi, uint32_t id, const uint8_t *d, int len, uint64_t u);
 static void decode_frame(int ifi, uint32_t id, int eff, const uint8_t *d, int len){
   uint64_t u=0; for (int k=0;k<8;k++) u |= (uint64_t)(k<len?d[k]:0) << (8*k);
   int fam = family(); if (fam < 0) fam = candb_fam();
   unsigned v;
+  if (fw240710 && !eff) decode_240710(ifi, id, d, len, u);
 #define NEED(cond) do { if (fam < 0){ hold(ifi,id); return; } if (!(cond)) return; } while (0)
 
   /* ======================= can1 (I-CAN mirror, 10 Hz) - our decodes, CAN-INVENTORY.md s2/s5 =======================
    * fam == 0: the Inster's own can1 layouts. fam < 2: the opendbc C-CAN chassis / ADAS layouts (2D and 3DLow cars). */
->>>>>>> upstream/develop
   if (ifi == 1 && !eff) switch (id) {
   case 0x5F5: NEED(fam == 0); put(ACW1, B(2)*40, "can1:5F5"); return;  /* E-compressor power, r=0.998 vs 0x56A (Med) */
   case 0x5F6: NEED(fam == 0); put(PTCW1, B(7)*40, "can1:5F6");         /* PTC heater power, r=0.994 vs 0x56B (Med) */
@@ -647,10 +617,28 @@ static void decode_frame(int ifi, uint32_t id, int eff, const uint8_t *d, int le
 /* bus 0/1 named can0/can1 only (a recording's bus index can name another interface); CAN FD payloads are not decoded */
 static int canN(const char *s);
 static char busname[8][16];
+/* ---------------------------------------------------------------- 240710 (Ioniq 5 AU, NE, 3D-High) overrides */
+static void decode_240710(int ifi, uint32_t id, const uint8_t *d, int len, uint64_t u){
+  if (ifi != 0) return;
+  switch (id) {
+  case 0x0A2: {                        /* 4 wheel speeds, 16-bit LE — fast can0 frame, scale 0.03125 confirmed */
+    if (len < 8) return;
+    for (int k = 0; k < 4; k++) F.w[k] = ((u >> (16*k)) & 0xFFFF) * 0.03125;
+    F.ok_w = 1;
+    F.spd = F.w[0]; F.ok_v = 1;
+    put(SPD1, F.spd, "240710:0A2");
+    put(SPDU1, 0, "240710:0A2");
+    return; }
+  case 0x465: {                        /* brake/stop flag: B7 bit 3 (0x08) — tentative; fires at standstill */
+    if (len < 8) return;
+    F.brk = (d[7] & 0x08) ? 1 : 0; F.ok_brk = 1;
+    return; }
+  default: return;
+  }
+}
 static void decode(int ifi, uint32_t id, int eff, const uint8_t *d, int len){
   if (ifi < 0 || ifi > 1 || canN(busname[ifi]) != ifi || len > 8) return;
   mark_family(id, eff); decode_frame(ifi, id, eff, d, len); }
-
 /* ---------------------------------------------------------------- source switch (/tmp/.ndg_src.conf) */
 static const char *p_srcconf = "/tmp/.ndg_src.conf";
 static char sel_clim[8]="can1", sel_spd[8]="can1", sel_dte[8]="can0", sel_odo[8]="can0";
@@ -1268,11 +1256,7 @@ static void handle(int i, uint32_t id, int eff, int fd, const uint8_t *d, int le
   decode(i,id,eff,d,len); flush_held(); th_sample();
   if (i == 1 && !eff && (id == 0x200 || id == 0x201 || id == 0x202 || id == 0x394 || id == 0x4F1 || (id == 0x1AB && family() == 2))){
     long t = now_ms(); if (t - g_fast_last >= 25){ g_fast_last = t; write_fast(); } } }
-<<<<<<< HEAD
-static void tick(const char *state, long t){ read_srcconf(); read_carconf(); car_fw_eval(); car_eval(); rec_tick(); write_state(state,t); write_all(t); adas_tick(); chg_write(0); }
-=======
-static void tick(const char *state, long t){ read_srcconf(); read_carconf(); car_eval(); rec_tick(); write_state(state,t); write_all(t); adas_tick(); chg_write(0); bus_summary(0); }
->>>>>>> upstream/develop
+static void tick(const char *state, long t){ read_srcconf(); read_carconf(); car_fw_eval(); car_eval(); rec_tick(); write_state(state,t); write_all(t); adas_tick(); chg_write(0); bus_summary(0); }
 
 /* ---------------------------------------------------------------- capture-file parsing (replay modes) */
 /* "<t_ms> <bus name> <id hex> <dlc | F<len>> <bytes...>"; the bus name gets its index (canN keeps N) */
