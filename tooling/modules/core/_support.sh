@@ -30,9 +30,6 @@ case "$CT" in
 esac
 # a car we have no name for: its GUI type still tells the family of its head-unit pages
 [ "$CLASS" = unknown ] && [ -n "$CT" ] && case "$GUI" in 1) CLASS=newgui;; 3) CLASS=eco3;; esac
-<<<<<<< HEAD
-case "$FW" in *260128|*240710) FWOK=1;; '') FWOK=-1;; *) FWOK=0;; esac
-=======
 # Firmware tier (same words as the module tiers). It matters for the modules that patch vendor processes in memory
 # (HOOKMODS): each refuses on any binary it has no fingerprint for, and on a "try" firmware they also need "Try it anyway".
 #   ok  260128: what NDG is developed and tested on
@@ -49,7 +46,6 @@ case "$FW" in
   '')      FWOK=-1; FWT=try; FWN="head-unit software version not read";;
   *)       FWOK=0; FWT=no;  FWN="not a validated build: the in-process patches switch themselves off";;
 esac
->>>>>>> upstream/develop
 js(){ printf '%s' "$1" | tr -d '"\\' | tr -d '[:cntrl:]'; }
 T=""; N=""; RUNS=""
 if [ -f "$CONF" ]; then

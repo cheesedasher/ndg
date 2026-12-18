@@ -30,10 +30,7 @@
 . "$(dirname "$0")/../_common.sh"
 
 BIN="$NDG_CODE/bin"
-<<<<<<< HEAD
-=======
 # libreceiver-lib.so: 260128, 260319, 240710 (community: an Ioniq 5 AU owner's binaries; every landmark validated, 5/5 hooks armed)
->>>>>>> upstream/develop
 EXP_RCV=124796e1c62220f62471d4ea8fb0372fdf90049aca698cd2284c594d26541718,0d71cefcd2b091c00cf6bc027c71b03552151ffa652bfef6d484534b94e5c563,4b676f817032513515967ed2dd308e811b737858b9ad180990fec70336e838dd
 SO=ev_aa_model.so
 CONF=/tmp/ev_aa_model.conf
