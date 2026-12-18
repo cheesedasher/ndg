@@ -80,14 +80,16 @@ Item {
         return out.join(" · ")
     }
     function confColor(c) { return c === "H" ? "#4CAF62" : (c === "M" ? "#D9A441" : "#6B7077") }
-    // buses present (NB = IDs per bus, can0..can3)
+    // buses present (NB = IDs per bus index, BN = interface name per index: canN or any other CAN interface name,
+    // FDN = CAN FD frames per bus)
+    function busName(i) { var bn = (cd.all && cd.all.BN) ? cd.all.BN : []; return bn[i] ? String(bn[i]) : "can" + i }
     function busesTxt() {
-        var nb = cd.all.NB || [], o = []
-        for (var i = 0; i < nb.length; i++) if (nb[i] > 0 || i < 2) o.push("can" + i + " " + nb[i] + " IDs")
+        var nb = cd.all.NB || [], fdn = cd.all.FDN || [], o = []
+        for (var i = 0; i < nb.length; i++) if (nb[i] > 0 || i < 2) o.push(busName(i) + " " + nb[i] + " IDs" + (fdn[i] > 0 ? " (FD)" : ""))
         return o.join(" · ")
     }
-    property var busModel: { var m = [["both", "All"], ["0", "can0"], ["1", "can1"]]; var nb = (cd.all && cd.all.NB) ? cd.all.NB : []
-                             for (var i = 2; i < nb.length; i++) if (nb[i] > 0) m.push([String(i), "can" + i]); return m }
+    property var busModel: { var m = [["both", "All"], ["0", busName(0)], ["1", busName(1)]]; var nb = (cd.all && cd.all.NB) ? cd.all.NB : []
+                             for (var i = 2; i < nb.length; i++) if (nb[i] > 0) m.push([String(i), busName(i)]); return m }
     function busBg(b) { return ["#1E2E40", "#2E2440", "#203A2A", "#3A2E1C"][b] || "#2B2D33" }
     function busFg(b) { return ["#8EC1F0", "#C3A6F0", "#8FE0A8", "#F0C98E"][b] || "#E6E8EA" }
     function hms(s) { s = Math.max(0, Math.floor(s)); return Math.floor(s / 3600) + ":" + ("0" + Math.floor(s / 60) % 60).slice(-2) + ":" + ("0" + s % 60).slice(-2) }
@@ -158,7 +160,7 @@ Item {
                     Item { width: 62; height: 30
                         Rectangle { width: 46; height: 26; radius: 6; anchors.verticalCenter: parent.verticalCenter
                             color: pg.busBg(bus)
-                            Text { anchors.centerIn: parent; text: "can" + bus; color: pg.busFg(bus); font.pixelSize: 14; font.family: "HKMC_FONT_R" } } }
+                            Text { anchors.centerIn: parent; text: pg.busName(bus); color: pg.busFg(bus); font.pixelSize: 14; elide: Text.ElideRight; width: 44; horizontalAlignment: Text.AlignHCenter; font.family: "HKMC_FONT_R" } } }
                     Text { width: 84; anchors.verticalCenter: parent.verticalCenter; text: "0x" + cid; color: "#F4F5F6"; font.family: "HKMC_FONT_B"; font.pixelSize: 22 }
                     Text { width: 96; anchors.verticalCenter: parent.verticalCenter; text: rate.toFixed(1) + " Hz"; color: rate >= 5 ? "#C9CDD2" : "#8A8F96"; font.family: "HKMC_FONT_R"; font.pixelSize: 18 }
                     Row {
@@ -228,7 +230,7 @@ Item {
         NdgCard {
             visible: pg.selKey !== ""
             x: 0; y: 0; width: 760; height: detTab.height - 4
-            title: detTab.r ? ("can" + detTab.r[0] + " · 0x" + detTab.r[1]) : pg.selKey
+            title: detTab.r ? (pg.busName(detTab.r[0]) + " · 0x" + detTab.r[1]) : pg.selKey
             note: detTab.r ? (detTab.r[4].toFixed(1) + " Hz · " + detTab.r[3] + " frames · last " + detTab.r[5] + " ms ago") : "not seen"
             Text { x: 0; y: 0; width: parent.width; elide: Text.ElideRight; color: "#F4F5F6"; font.family: "HKMC_FONT_B"; font.pixelSize: 26
                    text: detTab.e ? detTab.e.g : (detTab.r ? detTab.r[9] : "") }
@@ -327,10 +329,10 @@ Item {
                 x: 0; y: 62; width: parent.width; spacing: 0
                 NdgRow { vsize: 21; label: "File"; value: recTab.rr.path ? String(recTab.rr.path).split("/").slice(-2).join("/") + (recTab.rr.part > 0 ? "  (+ part ." + recTab.rr.part + ")" : "") : "--" }
                 NdgRow { vsize: 21; label: "Size / frames"; value: recTab.rr.bytes !== undefined ? (recTab.rr.bytes / 1048576).toFixed(2) + " MB · " + recTab.rr.frames + " frames" : "--" }
-                NdgRow { vsize: 21; label: "Frames per bus"; value: recTab.rr.bf ? recTab.rr.bf.map(function(n, i) { return "can" + i + " " + n }).filter(function(t, i) { return i < 2 || recTab.rr.bf[i] > 0 }).join(" · ") : "--"
+                NdgRow { vsize: 21; label: "Frames per bus"; value: recTab.rr.bf ? recTab.rr.bf.map(function(n, i) { return pg.busName(i) + " " + n }).filter(function(t, i) { return i < 2 || recTab.rr.bf[i] > 0 }).join(" · ") : "--"
                          src: "buses listening: " + ((cd.all && cd.all.BUSES) ? cd.all.BUSES : "?") }
-                NdgRow { vsize: 21; label: "Rate"; value: (recTab.rr.bps > 0 ? "" : "≈ ") + recTab.mbh.toFixed(1) + " MB/h"
-                         src: recTab.rr.bps > 0 ? "measured (60 s window)" : "estimate (capture: 13 KB/s); measured after 60 s" }
+                NdgRow { vsize: 21; label: "Rate"; value: recTab.rr.idle === 1 ? "bus idle: no frames" : (recTab.rr.bps > 0 ? "" : "≈ ") + recTab.mbh.toFixed(1) + " MB/h"
+                         src: recTab.rr.idle === 1 ? "no CAN frames in the last 60 s (car off or asleep); still recording" : recTab.rr.bps > 0 ? "measured (60 s window)" : "estimate (capture: 13 KB/s); measured after 60 s" }
                 NdgRow { vsize: 21; label: "Stick free"; value: recTab.rr.free_mb > 0 ? (recTab.rr.free_mb / 1024).toFixed(1) + " GB · ~" + Math.floor(recTab.rr.free_mb / recTab.mbh) + " h" : "--" }
                 NdgRow { vsize: 20; label: "Status"; value: recTab.rr.err ? recTab.rr.err : (!cd.ok ? "ndg_canrx not running" : recTab.paused ? "paused for this plug (next plug records again)" : recTab.on ? "writing · new part every 50 MB" : "recording off (CANREC=0?)")
                          valueColor: recTab.rr.err ? "#F07A6A" : recTab.paused ? "#E0B070" : "#A3D9B1" }

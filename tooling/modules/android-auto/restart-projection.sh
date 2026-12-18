@@ -19,7 +19,8 @@ P=$(pidof $APP 2>/dev/null | cut -d' ' -f1)
 echo "$APP pid=$P" >>"$L"
 # wireless AA lives inside AppProjection (+ the hotspot): stop it cleanly first
 . "$(dirname "$0")/_aa_rearm.sh"
-WASW=0; { [ -f /tmp/.ndg_ap_wpa.pid ] || [ -f /tmp/.ndg_aa76.pid ]; } && WASW=1
+# "was running" = a LIVE wireless.sh instance (the lock file alone outlives every session -> every restart re-armed wireless)
+WASW=0; aa_owner_pid >/dev/null && WASW=1
 [ "$WASW" = 1 ] && { echo "stopping wireless AA first (81); it is restarted after the projection app is back" >>"$L"; sh "$(dirname "$0")/wireless-stop.sh" >>"$L" 2>&1; }
 [ -n "$DBUS_SESSION_BUS_ADDRESS" ] || { echo "REFUSED: no working session bus" >>"$L"; fin 4; }
 # on-car: /log_data/AppLauncher.log does NOT exist on the car (AppLauncher logs to DLT there; the VM harness

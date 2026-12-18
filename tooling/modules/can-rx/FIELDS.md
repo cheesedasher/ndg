@@ -199,3 +199,19 @@ fresh, else 0x57D) · `rkw` regen kW (−motor when negative) · `ckw` charging 
 0 none / 1 AC / 2 DC · `clw` climate W (A/C + PTC, selected source) · `hw` heater W · `ldw` 12 V system (LDC) W.
 Charging = standing still, pack power < −0.5 kW and (a charge session is on, or CHG = 1); DC = `CHGQ` (0x56A
 CF_Bms_FstCha) or > 12 kW. Tested in `test_canrx.sh` (load, regen, heater, the real AC charge = ct 1, a synthetic DC = ct 2).
+
+## 3D-High extras (contributors; Ioniq 5 / EV6)
+
+| Key | Meaning | Source frame | Scale | Conf. / credit |
+|---|---|---|---|---|
+| `SOC` | display SoC; 0 is rejected on both IDs (they read 0 for ~0.4 s at bus events) | 0x2FC / 0x0BC2FA02 B7, or can1 0x0C832001 B7 (~5 Hz all drive, `_SRC` `3DH:321`) | ×0.5 % | High (Oldcustard cdae7fe) |
+| `BT_MIN` | battery min cell temperature, signed; a transient 0 is ignored | 0x2FC B2 | °C | High on Ioniq 5 (beckershoff cad1471, Fidel10) |
+| `BT_MAX` | battery max cell temperature, signed; **EV6 only** (no max found on the Ioniq 5) | 0x2FC B3 | °C | Med (ultragain, EV6) |
+| `CDOOR` | charge door: 1 open, 2 closed (null on 2D cars); M-CAN, may be absent on the I-CAN bus | 0x3AA B4>>1 & 3 | code | High (beckershoff cad1471, Fidel10) |
+| `BT_HEATER` | battery heater power, as `HEATW` | 0x25D B2 ×100 | W | Med (ultragain) |
+| `EHEAT` | battery heater energy sum | 0x25D B3 ×100 | Wh | Med (ultragain) |
+| `PCST` | 0 idle, 1 conditioning **armed** (0x25D d5>>6 == 2), 2 **heating** (0x25D d2 > 0 or 0x2AD d1 b4-5 == 1) | 0x25D, 0x2AD | code | Med (ultragain; the previous build read d5>>6 == 2 as heating) |
+| `COOL_ACT` / `BT_INLET` / `BT_OUTLET` | **EV6 only**: coolant pump (raw), heater inlet °C, return °C | can1 0x364 B3 / B4 / B5 | raw / °C | Med (ultragain) |
+
+The EV6 is car type `CV1` (`CV`) in the MICOM identity. Every 3D-High decode also needs the 3D-High family (frames or
+optCanDB); frames that arrive before the family is known are held and decoded once it is.

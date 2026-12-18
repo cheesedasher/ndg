@@ -12,7 +12,7 @@ for f in /tmp/.ndg_can.json /tmp/.ndg_canall.json /tmp/.ndg_cantx.lock /tmp/.ndg
   [ -e "$f" ] && { echo "ABORT: $f exists on this host (another tool is using it)"; exit 1; }; done
 T=$(mktemp -d /tmp/cantx_mock.XXXX); pass=0; fail=0
 ok(){ pass=$((pass+1)); echo "  PASS  $*"; }; ko(){ fail=$((fail+1)); echo "  FAIL  $*"; }
-cleanup(){  kill $TP $MP $DP ${NF:-} 2>/dev/null; p=$(cat /tmp/.ndg_cantx.follow.pid 2>/dev/null); [ -n "$p" ] && kill "$p" 2>/dev/null; sleep 1.5; rm -f /tmp/.ndg_aa_nav.json /tmp/.ndg_settings.conf /tmp/.ndg_cantx.follow.pid; rm -f /tmp/.ndg_can.json /tmp/.ndg_canall.json /tmp/.ndg_cantx.lock /tmp/.ndg_cantx.rate /tmp/.ndg_cantx.ring /tmp/.ndg_cantx.json /tmp/.ndg_cantx.hold.pid /tmp/.ndg_session_dir /tmp/.ndg_cantx.pc.lock /tmp/.ndg_cantx.rate.lock /tmp/.ndg_cantx.pc_want /tmp/.ndg_cantx.pc_handoff; rm -rf /tmp/.ndg_ptimer* "$T"; }
+cleanup(){  kill $TP $MP $DP ${NF:-} 2>/dev/null; p=$(cat /tmp/.ndg_cantx.follow.pid 2>/dev/null); [ -n "$p" ] && kill "$p" 2>/dev/null; sleep 1.5; rm -f /tmp/.ndg_aa_nav.json /tmp/.ndg_settings.conf /tmp/.ndg_cantx.follow.pid; rm -f /tmp/.ndg_can.json /tmp/.ndg_canall.json /tmp/.ndg_cantx.lock /tmp/.ndg_cantx.rate /tmp/.ndg_cantx.ring /tmp/.ndg_cantx.json /tmp/.ndg_cantx.hold.pid /tmp/.ndg_session_dir /tmp/.ndg_cantx.pc.lock /tmp/.ndg_cantx.rate.lock /tmp/.ndg_cantx.pc_want /tmp/.ndg_cantx.pc_handoff; rm -rf /tmp/.ndg_ptimer* /tmp/.ndg_cantx_bus "$T"; }
 trap cleanup EXIT
 cat > "$T/bus.conf" <<EOF
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
@@ -44,7 +44,10 @@ Can(bus, "/Can")
 GLib.MainLoop().run()
 EOF
 python3 -I "$T/mock.py" "unix:path=$T/bus" "$T/calls.txt" & MP=$!; sleep 1
-NDG_CANALL=$T/all.json NDG_CANDB=$T/db.json NDG_SRCCONF=/nonexistent "$BIN/ndg_canrx" --replay "$CAP" "$T/can.json" >/dev/null 2>&1
+if [ -f "$CAP" ]; then NDG_CANALL=$T/all.json NDG_CANDB=$T/db.json NDG_SRCCONF=/nonexistent "$BIN/ndg_canrx" --replay "$CAP" "$T/can.json" >/dev/null 2>&1
+else   # no capture (it lives outside the repo): the same SYNTHETIC parked state as test_cantx.sh (made-up values, no car data)
+  echo '{"R":[[1,"4F1",8,10,10,50,"0000000000000000"],[1,"386",8,10,50,40,"0000000000000000"],[1,"394",8,10,50,40,"0000000000802000"],[1,"490",8,10,10,40,"0000100000000000"]]}' > "$T/all.json"
+  echo '{"CARFAM":"2D","CARCODE":"AX","SOC":55.0,"SOC_OK":1,"AMB":10,"AMB_OK":1,"HEATW":0,"HEATW_OK":1}' > "$T/can.json"; fi
 cp "$T/all.json" /tmp/.ndg_canall.json; cp "$T/can.json" /tmp/.ndg_can.json
 # the capture is the Inster's: payload.sh supplies the car type on the car (CARCODE AX); CANService now requires it
 python3 -I -c "import json;p='/tmp/.ndg_can.json';j=json.load(open(p));j['CARCODE']='AX';json.dump(j,open(p,'w'),separators=(',',':'))"
@@ -53,7 +56,8 @@ fam(){ python3 -I -c "import json,sys;p='/tmp/.ndg_can.json';j=json.load(open(p)
 fam 3DH
 printf 'TRY_UNTESTED=1\nTRY_3D_CAN=1\n' > /tmp/.ndg_settings.conf # : Ioniq 5 (3DH) TX needs both opt-ins
 ( while :; do touch /tmp/.ndg_canall.json /tmp/.ndg_can.json; sleep 0.4; done ) & TP=$!
-mkdir -p "$T/x"; cp "$BIN/CANService" "$T/x/CANService"; cp "$BIN/CANService" "$T/x/dbus-send"   # same binary, other name
+SRC_BIN="${CANSERVICE:-$BIN/CANService}"   # CANSERVICE=<file>: test a build before it goes to bin/
+mkdir -p "$T/x"; cp "$SRC_BIN" "$T/x/CANService"; cp "$SRC_BIN" "$T/x/dbus-send"   # same binary, other name
 export NDG_DBUS_SOCK=$T/bus
 export NDG_CANTX_STAGE_TEST=$T   # host has no tmpfs /run or /tmp; real staging requires tmpfs
 "$T/x/CANService" --log "$T/tx.log" send 0x0C7 00 00 00 40 03 00 00 00 > "$T/o1" 2>&1; r1=$?
@@ -81,9 +85,9 @@ tail -2 "$T/calls.txt" | grep -c '^04 E8 08 00 00 00 00 00 00 0F 00' | grep -q 2
   && ok "SIGTERM on a hold -> 2x CLEAR sent, pid file removed (rc $r5)" || ko "sigterm r5=$r5 $(tail -3 "$T/o5")"
 # the tap scripts themselves, on a fake stick layout (modules/<module>/ + bin/), against the same mock bus
 [ -e /tmp/.ndg_tap ] && echo "  SKIP  tap-script test (/tmp/.ndg_tap exists on this host)" || {
-  U=$T/stick; mkdir -p "$U/modules/can-tx" "$U/modules/aa-cluster-tbt" "$U/modules/precond" "$U/bin" "$U/logs/<time>"; cp "$BIN/CANService" "$U/bin/"
+  U=$T/stick; mkdir -p "$U/modules/can-tx" "$U/modules/aa-cluster-tbt" "$U/modules/precond" "$U/bin" "$U/logs/20000101-000000"; cp "$SRC_BIN" "$U/bin/CANService"
   cp "$HERE"/../aa-cluster-tbt/_cantx.sh "$HERE"/../aa-cluster-tbt/follow.sh "$U/modules/aa-cluster-tbt/"; cp "$HERE"/*.sh "$HERE"/other-cars/cluster-*.sh "$U/modules/can-tx/"
-  echo "$U/logs/<time>" > /tmp/.ndg_session_dir   # what payload.sh writes at plug time
+  echo "$U/logs/20000101-000000" > /tmp/.ndg_session_dir   # what payload.sh writes at plug time
   rm -f /tmp/.ndg_cantx.logpath; : > "$T/calls.txt"
   sh "$U/modules/can-tx/prepare.sh" > "$T/p59" 2>&1; r59=$?
   [ $r59 = 0 ] && [ -f /tmp/.ndg_tap/cantx/ready ] && [ ! -s "$T/calls.txt" ] && ok "59 prepare: staged, $(ls /tmp/.ndg_tap/cantx | wc -l) param files, check PARKED, sent nothing" || ko "59 r=$r59 $(cat "$T/p59")"
@@ -96,7 +100,7 @@ tail -2 "$T/calls.txt" | grep -c '^04 E8 08 00 00 00 00 00 00 0F 00' | grep -q 2
   fam 2D   # everything below is the Inster
   sed -i '/^TRY_UNTESTED=/d; /^TRY_3D_CAN=/d' /tmp/.ndg_settings.conf 2>/dev/null
   ls "$U"/modules/can-tx/55-* "$U"/modules/can-tx/56-* >/dev/null 2>&1 && ko "taps 55/56 still present" || ok "taps 55/56 (0x0C7 start/stop) are gone"
-  L=$(cat /tmp/.ndg_cantx.logpath); case "$L" in "$U"/logs/<time>/CANTX_*.log) ok "session log is inside the plug's session folder: logs/<time>/$(basename "$L") ($(grep -c . "$L") lines)";; *) ko "log path $L";; esac
+  L=$(cat /tmp/.ndg_cantx.logpath); case "$L" in "$U"/logs/20000101-000000/CANTX_*.log) ok "session log is inside the plug's session folder: logs/20000101-000000/$(basename "$L") ($(grep -c . "$L") lines)";; *) ko "log path $L";; esac
   rm -f /tmp/.ndg_session_dir /tmp/.ndg_cantx.logpath; sh "$U/modules/can-tx/prepare.sh" >/dev/null 2>&1
   L=$(cat /tmp/.ndg_cantx.logpath); case "$L" in "$U"/CANTX_*.log) ok "no payload.sh session -> fallback log on the stick root: $(basename "$L")";; *) ko "fallback log path $L";; esac
   # ---- preconditioning START -> live UPDATE (START again) -> STOP through the real taps 53/54 (night)

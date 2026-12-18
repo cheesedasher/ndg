@@ -1,9 +1,10 @@
-# Builds every binary from source, assembles the stick build and checks it. On a tag (v*), publishes a release with
-# the zip + the GPL source of BusyBox. No firmware file is downloaded or needed at any step.
+# Builds every binary from source, assembles the stick build and checks it. On a tag (v*) that is on main, publishes a
+# release with the zip + the GPL source of BusyBox; the release text is that tag's section of CHANGELOG.md
+# ("## vYYYY.MM.DD ..."). No firmware file is downloaded or needed at any step.
 # (The CANService / N Sound host tests replay a real CAN capture from the car, which is not published: run them locally.)
 name: build
 on:
-  push: { branches: [main], tags: ["v*"] }
+  push: { branches: [main, develop], tags: ["v*"] }
   pull_request:
 permissions: { contents: write }
 jobs:
@@ -11,6 +12,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }        # full history + tags: the build's version string is `git describe` (v-tag, commits, hash)
+      - name: Releases come from main only
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          git fetch -q origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "tag $GITHUB_REF_NAME is not on main: no release"; exit 1; }
       - name: Toolchain
         run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc libc6-dev busybox python3
       - name: Build all binaries from source (ours + dropbear/BusyBox/tcpdump upstream)
@@ -30,7 +37,18 @@ jobs:
         with: { name: ndg-stick, path: out/ndg/ }
       - uses: actions/upload-artifact@v4
         with: { name: busybox-gpl-source, path: gpl-source/ }
-      - name: Release (tags only)
+      - name: Release notes (this tag's section of CHANGELOG.md)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          awk -v t="## $GITHUB_REF_NAME" '$0 == t || index($0, t " ") == 1 { on = 1; next } on && /^## / { exit } on' CHANGELOG.md > release-notes.md || true
+          [ -s release-notes.md ] || echo "NDG $GITHUB_REF_NAME. See CHANGELOG.md." > release-notes.md
+          cat release-notes.md
+      - name: Release (tags on main only)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
-        with: { files: "dist/*\ngpl-source/*" }
+        with:
+          name: NDG ${{ github.ref_name }}
+          body_path: release-notes.md
+          files: |
+            dist/*
+            gpl-source/*

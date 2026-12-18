@@ -3,12 +3,24 @@
 # Interlock inputs are REAL: the on-car capture (parked, EPB on, READY) replayed through bin/ndg_canrx,
 # then mutated per test case. Usage: ./test_cantx.sh   (exit 0 = all pass)
 set -u
-HERE="$(cd "$(dirname "$0")" && pwd)"; BIN="$HERE/../../bin"; S="$BIN/CANService"
+HERE="$(cd "$(dirname "$0")" && pwd)"; BIN="$HERE/../../bin"; S="${CANSERVICE:-$BIN/CANService}"   # CANSERVICE=<file>: test a build before it goes to bin/
 CAP="${CAP:-$HERE/../../../../extras/test-captures/parked.can_capture.txt}"
 T=$(mktemp -d /tmp/cantx_test.XXXX); trap 'rm -rf "$T"' EXIT
 pass=0; fail=0
 ok(){ pass=$((pass+1)); echo "  PASS  $*"; }; ko(){ fail=$((fail+1)); echo "  FAIL  $*"; }
-NDG_CANALL=$T/base_all.json NDG_CANDB=$T/db.json NDG_SRCCONF=/nonexistent "$BIN/ndg_canrx" --replay "$CAP" "$T/base_can.json" || { echo "replay failed"; exit 1; }
+if [ -f "$CAP" ]; then
+  NDG_CANALL=$T/base_all.json NDG_CANDB=$T/db.json NDG_SRCCONF=/nonexistent "$BIN/ndg_canrx" --replay "$CAP" "$T/base_can.json" || { echo "replay failed"; exit 1; }
+else
+  # No capture (it lives outside the repo): a SYNTHETIC parked state in ndg_canrx's JSON shape - standstill, wheels 0,
+  # TCS13 StandStill=1 + PBRAKE_ACT=1, EPB11 status 2, READY. Made-up values, no car data. The cases below mutate it as before.
+  echo "  (no capture at $CAP: synthetic parked state)"
+  cat > "$T/base_all.json" <<'JSON'
+{"R":[[1,"4F1",8,10,10,50,"0000000000000000"],[1,"386",8,10,50,40,"0000000000000000"],[1,"394",8,10,50,40,"0000000000802000"],[1,"490",8,10,10,40,"0000100000000000"]]}
+JSON
+  cat > "$T/base_can.json" <<'JSON'
+{"CARFAM":"2D","CARCODE":"AX","SOC":55.0,"SOC_OK":1,"AMB":10,"AMB_OK":1,"HEATW":0,"HEATW_OK":1}
+JSON
+fi
 # mk <name> <python mutation of a (canall) and j (can.json)>  -> $T/<name>_all.json + _can.json, mtimes = now
 mk(){ python3 -I - "$T" "$1" "$2" <<'EOF'
 import json,sys
@@ -94,6 +106,15 @@ rc=$(run parked_i5 send 0x115 0D 00 00 0C 00 64 00 00); grep -q 'DRYRUN.*ay=\[04
 rc=$(run parked_i5 send 0x115 43 00 00 0C 02 58 00 00); grep -q 'DRYRUN.*ay=\[04 CC 08 43 00 00 FF 58 02 F0 00\]' "$T/out" && ok "3D-High: 0x115 far right 600 m -> 0x4CC LE + d3=FF + d6=F0" || ko "3d 115 farm rc=$rc $(grep -E 'DRYRUN|REFUSED|THEORY' "$T/out")"
 rc=$(run parked_i5 send 0x115 46 00 00 24 00 01 10 05); grep -q 'DRYRUN.*ay=\[04 CC 08 46 00 00 FF 01 00 01 50\]' "$T/out" && ok "3D-High: 0x115 far left 1.5 km -> 0x4CC LE + unit 01 + tenth 50" || ko "3d 115 km rc=$rc $(grep -E 'DRYRUN|REFUSED|THEORY' "$T/out")"
 rc=$(run parked_i5 send 0x115 08 00 00 00 00 00 00 F0); grep -q 'DRYRUN.*ay=\[04 CC 08 08 00 00 00 00 00 00 00\]' "$T/out" && ok "3D-High: 0x115 clear -> 0x4CC 08 00 00 00 00 00 00 00" || ko "3d 115 clr rc=$rc $(grep -E 'DRYRUN|REFUSED|THEORY' "$T/out")"
+# AA_TBT_FAR3D=1 (beckershoff 18249fe): far distance in 100 m steps + tens of metres (the IONIQ 5's own frames); near unchanged
+printf 'TRY_UNTESTED=1\nTRY_3D_CAN=1\nAA_TBT_FAR3D=1\n' > "$T/far3d.conf"
+rc=$(NDG_SETTINGS=$T/far3d.conf run parked_i5 send 0x115 43 00 00 0C 02 26 00 00); grep -q 'DRYRUN.*ay=\[04 CC 08 43 00 00 FF 05 00 F1 50\]' "$T/out" && ok "AA_TBT_FAR3D=1: far right 550 m -> 0x4CC 43 00 00 FF 05 00 F1 50" || ko "far3d 550 rc=$rc $(grep -E 'DRYRUN|REFUSED|THEORY' "$T/out")"
+rc=$(NDG_SETTINGS=$T/far3d.conf run parked_i5 send 0x115 46 00 00 24 00 04 10 09); grep -q 'DRYRUN.*ay=\[04 CC 08 46 00 00 FF 31 00 F1 00\]' "$T/out" && ok "AA_TBT_FAR3D=1: far left 4.9 km -> 0x4CC .. FF 31 00 F1 00" || ko "far3d 4.9 rc=$rc $(grep -E 'DRYRUN|REFUSED|THEORY' "$T/out")"
+rc=$(NDG_SETTINGS=$T/far3d.conf run parked_i5 send 0x115 0D 00 00 0C 00 64 00 00); grep -q 'DRYRUN.*ay=\[04 CC 08 0D 00 00 0C 64 00 00 00\]' "$T/out" && ok "AA_TBT_FAR3D=1: near 100 m unchanged (LE metres)" || ko "far3d near rc=$rc $(grep -E 'DRYRUN|REFUSED|THEORY' "$T/out")"
+# AA_TBT_FORCE_CLASSIC=1 (beckershoff e8e5a55, diagnostic): classic IDs untranslated on 3D-High; the precond relay stays 0x0C7-translated
+printf 'TRY_UNTESTED=1\nTRY_3D_CAN=1\nAA_TBT_FORCE_CLASSIC=1\n' > "$T/cls.conf"
+rc=$(NDG_SETTINGS=$T/cls.conf run parked_i5 send 0x115 0D 00 00 0C 00 64 00 00); grep -q 'DRYRUN.*ay=\[01 15 08 0D 00 00 0C 00 64 00 00\]' "$T/out" && grep -q '3D-CLASSIC 0x115' "$T/out" && ok "AA_TBT_FORCE_CLASSIC=1: 0x115 sent as is on 3D-High" || ko "cls 115 rc=$rc $(grep -E 'DRYRUN|REFUSED|THEORY|CLASSIC' "$T/out")"
+rc=$(NDG_SETTINGS=$T/cls.conf run parked_i5 send 0x1E7 13 12 2E 00 00 08 09 00); grep -q 'DRYRUN.*ay=\[01 E7 08 13 12 2E 00 00 08 09 00\]' "$T/out" && ok "AA_TBT_FORCE_CLASSIC=1: 0x1E7 sent as is on 3D-High" || ko "cls 1E7 rc=$rc $(grep -E 'DRYRUN|REFUSED|THEORY|CLASSIC' "$T/out")"
 echo "TRY_UNTESTED=1" > "$T/try.conf"
 rc=$(NDG_SETTINGS=$T/try.conf run kona2d send 0x115 0D 00 00 0C 00 64 00 00); [ "$rc" = 0 ] && grep -q 'DRYRUN.*0x115' "$T/out" && grep -q 'UNTESTED 2D/3DL car' "$T/out" && ok "Kona (2D) + TRY_UNTESTED=1: 0x115 allowed, logged as an untested 2D car" || ko "115 kona2d try rc=$rc $(cat "$T/out")"
 rc=$(NDG_SETTINGS=$T/try.conf run not2d send 0x115 0D 00 00 0C 00 64 00 00); [ "$rc" = 3 ] && ! grep -q DRYRUN "$T/out" && ok "3D-High car + TRY_UNTESTED=1: still refused (rc 3)" || ko "115 not2d try rc=$rc $(cat "$T/out")"
@@ -242,8 +263,8 @@ wait 2>/dev/null; echo '{}' > "$OV"; FP=$(feed "$NAV" "$OV"); sleep 0.5
 ( sleep 1.5; echo '{"active":0}' > "$OV" ) & rc=$(fol moving nav-follow --for 4)
 grep -q 'STOP -> CLEAR: .*guidance inactive' "$T/out" && [ "$(grep -c 'ay=\[01 15 08 08 00 00 00 00 00 00 F0\]' "$T/out")" = 2 ] && ok "phone ends guidance (active=0) mid-run -> CLEAR x2" || ko "inactive mid-run $(grep -E 'STOP|GO' "$T/out")"
 echo '{}' > "$OV"; sleep 0.5
-( touch "$T/moving_all.json" "$T/moving_can.json"; NDG_CANALL=$T/moving_all.json NDG_CANJSON=$T/moving_can.json NDG_AANAV=$NAV NDG_SETTINGS=$ST "$S" --dry-run nav-follow > "$T/out" 2>&1 ) & SP=$!
-sleep 1.5; pkill -TERM -f "CANService --dry-run nav-follow$" ; wait $SP 2>/dev/null
+( touch "$T/moving_all.json" "$T/moving_can.json"; NDG_CANALL=$T/moving_all.json NDG_CANJSON=$T/moving_can.json NDG_AANAV=$NAV NDG_SETTINGS=$ST exec "$S" --dry-run nav-follow > "$T/out" 2>&1 ) & SP=$!
+sleep 1.5; kill -TERM $SP; wait $SP 2>/dev/null   # by PID (exec: the subshell IS CANService), never a name match
 grep -q 'signal -> CLEAR' "$T/out" && [ "$(grep -c 'ay=\[01 15 08 08 00 00 00 00 00 00 F0\]' "$T/out")" = 2 ] && ok "SIGTERM (unplug watchdog / STOP) -> CLEAR x2, exit" || ko "sigterm $(tail -5 "$T/out")"
 grep -q 'ay=\[01 23 08 FF FF FF C0 FF FF FF 00\]' "$T/out" && ! grep -q 'ay=\[01 23 08 00 00' "$T/out" && ok "0x123 (HU_CLU_PE_07): no lane point (FF FF FF) while following, AppNavi's idle frame FF FF FF C0 FF FF FF 00 on stop: no stray '0 m' box" || ko "0x123 idle $(grep -o 'ay=\[01 23[0-9A-F ]*\]' "$T/out" | sort -u | tr '\n' ' ')"
 echo "AA_CLUSTER_TBT=0" > "$ST"; sleep 0.2
@@ -311,8 +332,8 @@ h=[t(l) for l in L if 'precond-relay: hold' in l and 'inactive' in l]; c=[t(l) f
 sys.exit(0 if h and c and c[0]-h[0]>=9900 else 1)
 EOF
 echo "$CHG" > "$OV"; sleep 0.5
-( touch "$T/moving_all.json" "$T/moving_can.json"; NDG_CANALL=$T/moving_all.json NDG_CANJSON=$T/moving_can.json NDG_AANAV=$NAV NDG_SETTINGS=$ST "$S" --dry-run nav-follow > "$T/out" 2>&1 ) & SP=$!
-sleep 1.5; pkill -TERM -f "CANService --dry-run nav-follow$" ; wait $SP 2>/dev/null
+( touch "$T/moving_all.json" "$T/moving_can.json"; NDG_CANALL=$T/moving_all.json NDG_CANJSON=$T/moving_can.json NDG_AANAV=$NAV NDG_SETTINGS=$ST exec "$S" --dry-run nav-follow > "$T/out" 2>&1 ) & SP=$!
+sleep 1.5; kill -TERM $SP; wait $SP 2>/dev/null   # by PID (exec: the subshell IS CANService), never a name match
 grep -q 'CANCEL.*SIGTERM' "$T/out" && grep -q 'ay=\[02 27 08 FF 00 00 00 00 00 00 00\]' "$T/out" && ok "SIGTERM (unplug / stop) -> vendor CANCEL" || ko "sigterm $(tail -4 "$T/out")"
 echo "$CHG" > "$OV"; printf 'AA_PRECOND=1\nAA_CLUSTER_TBT=1\n' > "$ST"; sleep 0.5
 ( sleep 2.5; echo '{"dest_m":61000,"eta_s":2400,"dest_name":"ESB Athlone","dests":"ESB Athlone","ndest":1,"dchg":"150/30000/-1"}' > "$OV" ) & rc=$(fol moving nav-follow --for 5); wait

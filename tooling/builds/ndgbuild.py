@@ -78,6 +78,7 @@ def load():
             m["keys_l"].append({"k": n, "d": d, "ch": ch, "c": c})
         m["forbid_l"] = [x.strip() for x in m.get("forbid", "").split(";") if x.strip()]
         m["debug"] = m.get("debug", "0").strip() == "1"
+        m["untested"] = m.get("untested", "0").strip() == "1"
         sp = [x.strip() for x in m.get("support", "try | try | try | not rated yet").split("|", 3)]
         if len(sp) != 4 or any(t not in TIERS for t in sp[:3]):
             sys.exit("MODULES.conf [module %s]: support = INSTER | NEWGUI | ECO3 | note, tiers %s" % (m["name"], "/".join(TIERS)))
@@ -114,6 +115,37 @@ def strip_modules(text, keep, fname):
     if stack:
         raise SystemExit("%s: unclosed '>>> mod:%s'" % (fname, stack[-1]))
     return "\n".join(out)
+
+
+
+GITVER_FILE = os.path.join(T, "builds", "git-version.txt")   # export-subst (.gitattributes): `git archive` fills it in
+
+
+def git_version():
+    """Release string: the newest v* tag + commits since + short hash, -dirty when tooling/ has uncommitted changes.
+    e.g. v2026.12.18 (tagged) / v2026.12.18-3-gabc1234 / v2026.12.18-3-gabc1234-dirty. No tag yet: g<hash>.
+    Outside a checkout (`git archive`, e.g. a CI or container builder) git-version.txt carries the same string; else ""."""
+    top = os.path.dirname(T)
+    def g(*a):
+        try:
+            r = subprocess.run(["git", "-C", top] + list(a), capture_output=True, text=True, timeout=20)
+            return r.stdout.strip() if r.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    if g("rev-parse", "--is-inside-work-tree") == "true" and os.path.isdir(os.path.join(top, ".git")):
+        d = g("describe", "--tags", "--match", "v[0-9]*", "--abbrev=7") or ("g" + g("rev-parse", "--short=7", "HEAD"))
+        if d == "g":
+            return ""
+        if g("status", "--porcelain", "--untracked-files=normal", "--", "tooling"):
+            d += "-dirty"
+        return d
+    try:
+        v = open(GITVER_FILE).read().split()
+    except OSError:
+        return ""
+    if not v or "$Format" in v[0]:
+        return os.environ.get("NDG_GIT_VERSION", "")
+    return v[0] if v[0] else ("g" + v[1] if len(v) > 1 else "")
 
 
 def md5(b):
@@ -258,12 +290,15 @@ def assemble(bid, dest, quiet=False):
                 os.chmod(out, 0o755)
             written[os.path.relpath(out, dest)] = md5(data)
     # ---- 3. generated files ----
-    ver = time.strftime("%Y%m%d-%H%M")
+    built = time.strftime("%Y%m%d-%H%M")
+    gv = git_version()
+    ver = gv or built          # the release string: tag / commits / hash / -dirty (date only when git can't tell)
     feats = " ".join(inc)
     gen = {}
     gen["ndg-build.conf"] = ("# written by tooling/builds/ndgbuild.py - which build this stick carries (payload.sh parses it, never executes it)\n"
-                             "NDG_BUILD=%s\nNDG_NAME=%s\nNDG_VER=%s\nNDG_DEBUG=%s\nNDG_FEATURES=%s\nNDG_DEBUG_MODULES=%s\n" % (bid, bc["name"], ver, bc.get("debug_labels", "0"), feats,
-                             " ".join(m["name"] for m in mods if m["name"] in incs and m["debug"])))
+                             "NDG_BUILD=%s\nNDG_NAME=%s\nNDG_VER=%s\nNDG_BUILT=%s\nNDG_DEBUG=%s\nNDG_FEATURES=%s\nNDG_DEBUG_MODULES=%s\nNDG_UNTESTED_MODULES=%s\n" % (bid, bc["name"], ver, built, bc.get("debug_labels", "0"), feats,
+                             " ".join(m["name"] for m in mods if m["name"] in incs and m["debug"]),
+                             " ".join(m["name"] for m in mods if m["name"] in incs and m["untested"])))
     sl = ["# NDG settings (on the USB stick; read at every plug; the hub edits them). Effects are RAM-only.",
           "# KEY=digits per line, never executed. [choices] = values the hub offers. Generated from MODULES.conf for this build."]
     for m in mods:
@@ -304,6 +339,12 @@ def assemble(bid, dest, quiet=False):
                 r = subprocess.run(sh.split() + ["-n", os.path.join(dest, rel)], capture_output=True)
                 if r.returncode:
                     fail.append("%s -n %s: %s" % (sh, rel, r.stderr.decode()[:200]))
+    # awk lint: the car's busybox awk (1.23.2) reads NAME ( as a call to function NAME (tooling/builds/check_awk.py)
+    shs = [os.path.join(dest, r) for r in written if r.endswith(".sh")]
+    if shs:
+        r = subprocess.run([sys.executable, "-I", os.path.join(T, "builds", "check_awk.py")] + shs, capture_output=True, text=True)
+        for ln in r.stdout.splitlines():
+            fail.append(ln.replace(dest + os.sep, ""))
     # QML lint (Qt 5.4 rejects these at load time: the page then fails to load on the car)
     for rel in written:
         if rel.endswith(".qml"):
@@ -373,7 +414,14 @@ def assemble(bid, dest, quiet=False):
                 if s.encode() in data:
                     hits.append("PERSONAL %r in %s" % (s if not isbin else s[:4] + "…", rel))
     # ndg-private.conf may sit on the owner's own stick (never in a zip: zips are assembled into an empty temp dir)
-    fail += hits
+    # builds.conf `traces = warn`: a minimal build keeps names of excluded modules in shared comments/labels; report them,
+    # don't fail. Personal data always fails. (gschuurman 72da4af)
+    warn = [h for h in hits if h.startswith("trace of")] if bc.get("traces", "fail") == "warn" else []
+    fail += [h for h in hits if h not in warn]
+    if warn:
+        say("  WARN %d trace(s) of excluded modules (traces = warn for this build; first 5):" % len(warn))
+        for w in warn[:5]:
+            say("       " + w)
     # ---- 6. registry coverage ----
     known = set(s for m in mods for s, _ in m["files_l"])
     for d, pat in (("modules", re.compile(r'^modules/[^/]+/([0-9]+-.*\.sh|_.*\.sh|Ndg.*\.(qml|js)|hs_tile_inject\.qml|.*\.qml)$')), ("bin", None)):
@@ -387,14 +435,14 @@ def assemble(bid, dest, quiet=False):
     nsh = sum(1 for r in written if r.startswith("modules/") and r.endswith(".sh"))
     nq = sum(1 for r in written if r.endswith(".qml"))
     nb = sum(1 for r in written if r.startswith("bin/"))
-    say("  build=%s name=%r ver=%s debug_labels=%s" % (bid, bc["name"], ver, bc.get("debug_labels", "0")))
+    say("  build=%s name=%r ver=%s built=%s debug_labels=%s" % (bid, bc["name"], ver, built, bc.get("debug_labels", "0")))
     say("  modules: " + feats)
     say("  files: %d scripts, %d QML, %d binaries, %d total; scanned for %d trace strings of %d excluded modules + %d private strings"
         % (nsh, nq, nb, len(written), len(forb), len(excl), len(privt)))
     for f in fail:
         say("  FAIL " + f)
     if not fail:
-        say("  OK   all checks (syntax, md5, needs, traces, personal data)")
+        say("  OK   all checks (syntax, md5, needs, %s, personal data)" % ("traces as warnings" if warn else "traces"))
     return not fail, ver, bc
 
 
@@ -451,7 +499,7 @@ def support_table(bid=None):
         if not m["builds_l"]:
             continue
         sp = m["support_l"]
-        L.append("| `%s` | %s | %s | %s | %s | %s |" % (m["name"], m["desc"], m.get("status", "–"), "🔧 Debug" if m["debug"] else "",
+        L.append("| `%s` | %s | %s | %s | %s | %s |" % (m["name"], m["desc"], m.get("status", "–"), "🔧 Debug" if m["debug"] else ("🧪 Untested" if m["untested"] else ""),
                  " | ".join(TIER_TXT[t] for t in sp[:3]), sp[3]))
     return "\n".join(L)
 

@@ -17,15 +17,15 @@ Item {
             if (lo > hi) return
             if (hi - lo < 1e-9) { hi += 1; lo -= 1 }
             var W = width, H = height
-            c.strokeStyle = sp.line; c.lineWidth = 2; c.beginPath(); var st = false
+            c.strokeStyle = String(sp.line); c.lineWidth = 2; c.beginPath(); var st = false
             for (var j = 0; j < n; j++) {
                 if (v[j] === null || isNaN(v[j])) { st = false; continue }
                 var x = j / (n - 1) * W, y = H - (v[j] - lo) / (hi - lo) * H
                 if (!st) { c.moveTo(x, y); st = true } else c.lineTo(x, y)
             }
             c.stroke()
-            c.fillStyle = "#6B7077"; c.font = "13px sans-serif"
-            c.fillText(String(Math.round(hi * 1000) / 1000), 2, 12); c.fillText(String(Math.round(lo * 1000) / 1000), 2, H - 2)
+            c.fillStyle = "#B4B9BF"; c.font = "17px sans-serif"
+            c.fillText(String(Math.round(hi * 1000) / 1000), 2, 16); c.fillText(String(Math.round(lo * 1000) / 1000), 2, H - 2)
         }
     }
 }

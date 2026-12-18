@@ -24,7 +24,7 @@ ALLOW = {"tooling/public/check_public.py"}          # this file lists the string
 # Exact self-links requested for the download instructions. The owner name remains forbidden everywhere else.
 SAFE_PUBLIC_LINKS = {
     "README.md": (
-        "https://github.com/cohaolain/ndg/actions/workflows/build.yml?query=branch%3Amain",
+        "https://github.com/cohaolain/ndg/actions/workflows/build.yml",
         "https://github.com/cohaolain/ndg/releases",
     ),
 }

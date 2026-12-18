@@ -6,18 +6,23 @@
  *
  * Messages (channel = the factory NavigationStatusEndpoint; ids from NavigationStatusEndpoint::routeMessage @0xe5510,
  * field numbers from libreceiver-lib's own k*FieldNumber constants, 260128):
- *   0x8003 NavigationStatus            1 status (0 UNAVAILABLE, 1 ACTIVE, 2 INACTIVE)
+ *   0x8003 NavigationStatus            1 status (0 UNAVAILABLE, 1 ACTIVE, 2 INACTIVE, 3 REROUTING = still guiding; "rerouting")
  *   0x8004 NavigationNextTurnEvent     1 road (string) 2 turn_side (1 LEFT 2 RIGHT 3 UNSPECIFIED) 3 event (NextTurnEnum)
  *                                      4 image (bytes, ignored) 5 turn_number 6 turn_angle
  *   0x8005 NavigationNextTurnDistanceEvent 1 distance_meters 2 time_to_turn_seconds 3 display_distance_e3 4 display_unit
  *                                      (3/4 = what Maps itself shows, e.g. 80 m while 1 says 82; recorded as disp_e3/disp_unit)
  *   (0x8004 5 turn_number / 6 turn_angle are recorded as exit / angle: the cluster's roundabout icon needs the exit angle)
  *   newer phones / AAP >= 1.6 (not parsed by the factory 1.5 receiver; MurzzZ PLAN Appendix C + the public AAP proto):
- *   0x8006 NavigationState             1 repeated step { 1 maneuver { 1 type } 2 road { 1 name } 3 lanes 4 cue { 1 text } }
- *                                      2 repeated destination { 1 address }
+ *   0x8006 NavigationState             1 repeated step { 1 maneuver { 1 type 2 exit 3 angle } 2 road { 1 name }
+ *                                        3 repeated lane { 1 repeated direction { 1 shape 2 highlighted } } 4 cue { 1 text } }
+ *                                      2 repeated destination { 1 address 2 charging station }
+ *                                      step 1 is the next maneuver; steps 2 and 3 (when the phone sends more than one) are kept
+ *                                      as mv2/road2/lanes2/exit2/angle2 and mv3/... and summarised in "more" ("type:road|type:road")
  *   0x8007 NavigationCurrentPosition   1 step_distance { 1 distance { 1 meters 2 display 3 unit } 2 time_to_step_s (int64, -1 = unknown) }
  *                                      2 repeated destination_distance { 1 distance { 1 meters } 2 eta "HH:mm" (local) 3 time_to_arrival_s }
- *                                      3 current_road { 1 name }
+ *                                      3 current_road { 1 name }  (recorded as cur_road)
+ * Discovery: every field the public proto does not have is listed once per connection in "unk" as its path, e.g.
+ *   "6.1.5 7.4" (0x8006 step field 5, 0x8007 field 4); the shim logs a line when the list grows (values: its DUMP lines).
  *
  * Normalisation: every maneuver is stored as the RICH NavigationType number (androidx Maneuver TYPE_* numbering:
  *   5/6 slight L/R, 7/8 L/R, 9/10 sharp L/R, 11/12 U-turn L/R, 3/4 keep L/R, 25/26 fork L/R, 36 straight, ...).
@@ -56,7 +61,16 @@ typedef struct {
   char dest_name[NAV_STR];/* destination label (UTF-8), "" none */
   /* AAP 1.6 extras (0x8006/0x8007), recorded for discovery + the relay; nothing here is sent to the car by the shim */
   char cue[NAV_STR];      /* first step's cue text (0x8006 1->4->1), "" none */
-  char lanes[80];         /* first step's lanes: lane|lane, each lane = shape[+shape], '*' = highlighted (0x8006 1->3), "" none */
+  char lanes[80];         /* first step's lanes: lane|lane, each lane = shape[+shape], '*' = highlighted (0x8006 1->3), "" none,
+                             "!" = the lanes did not fit (never a partial lane list) */
+  int  nsteps;            /* steps in the last 0x8006 (1 = only the next maneuver) */
+  char more[96];          /* steps 2 and 3 as "type:road|type:road" (road = the cue when the step has no road) */
+  int  mvn[2];            /* step 2 / 3: rich NavigationType, -1 none */
+  char roadn[2][48];      /* step 2 / 3: road (or cue) */
+  char lanesn[2][80];     /* step 2 / 3: lanes, as lanes */
+  int  exitn[2], anglen[2]; /* step 2 / 3: roundabout exit number / angle, -1 unknown */
+  char cur_road[NAV_STR]; /* 0x8007 3->1: the road the car is on, "" none */
+  char unk[120];          /* field paths not in the public proto seen this connection ("6.1.5 7.4"), " " separated */
   int  ndest;             /* destinations/waypoints in the last 0x8006 (2) / 0x8007 (2) list, 0 none */
   char dests[200];        /* all destination addresses in order, " | " separated (0x8006 2->1) */
   char wps[200];          /* per destination from 0x8007: metres/ETA/seconds; ';' separated, in order */
@@ -69,6 +83,7 @@ typedef struct {
   char dchg[160];         /* per destination "kW/Wh/s" or "-", '|' separated (record) */
   char dest_kind[12];     /* what dest_m / dest_name are: "final", "next stop" (0x8007 only covered the next one) or "" */
   int  next_chg;          /* index of the first destination with the charging-station field, -1 none */
+  int  rerouting;         /* last 0x8003 status was 3 (REROUTING) */
   int  aap_major, aap_minor; /* AA protocol version the phone answered with (set by the shim), -1 unknown */
   unsigned long n[5];     /* messages accepted per type 0x8003..0x8007 */
   unsigned long bad;      /* messages dropped (malformed) */
@@ -78,10 +93,17 @@ typedef struct {
 static void nav_reset_route(nav_state_t *s){
   s->mv=-1; s->side=0; s->ev=-1; s->rich=-1; s->dist_m=-1; s->step_s=-1; s->dest_m=-1; s->eta_s=-1;
   s->disp_e3=-1; s->disp_unit=-1; s->angle=-1; s->exit_no=-1;
-  s->eta_hhmm[0]=0; s->road[0]=0; s->dest_name[0]=0; s->cue[0]=0; s->lanes[0]=0; s->ndest=0; s->dests[0]=0; s->wps[0]=0; s->next_m=-1;
+  s->eta_hhmm[0]=0; s->road[0]=0; s->dest_name[0]=0; s->cue[0]=0; s->lanes[0]=0;
+  s->nsteps=0; s->more[0]=0; s->cur_road[0]=0;
+  for (int k=0;k<2;k++){ s->mvn[k]=-1; s->roadn[k][0]=0; s->lanesn[k][0]=0; s->exitn[k]=-1; s->anglen[k]=-1; }
+  s->ndest=0; s->dests[0]=0; s->wps[0]=0; s->next_m=-1;
   s->nd6=s->np7=0; s->dchg[0]=0; s->dest_kind[0]=0; s->next_chg=-1; }
 static void nav_init(nav_state_t *s){ memset(s,0,sizeof *s); s->active=-1; nav_reset_route(s); s->aap_major=s->aap_minor=-1; }
 /* (the shim re-applies the phone's AA version after every nav_init: it is per connection, not per route) */
+
+/* append sep+t (no sep when o is empty); 1 = appended, 0 = it would not fit (o unchanged) */
+static int nav_cat(char *o, size_t cap, const char *sep, const char *t){
+  size_t l=strlen(o), ls=strlen(sep), lt=strlen(t); if (l+ls+lt+1 >= cap) return 0; if (l) memcpy(o+l,sep,ls+1); strcat(o,t); return 1; }
 
 /* ------------------------------------------------------------------ bounded protobuf reader */
 typedef struct { const uint8_t *p, *e; } pb_t;
@@ -149,6 +171,11 @@ static const char *nav_type_name(int t){
   return (t>=0 && t<43) ? N[t] : "none"; }
 
 /* ------------------------------------------------------------------ messages */
+/* discovery: remember a field the public proto does not have, as "<path>.<field>", once per connection */
+static void nav_unk(nav_state_t *s, const char *path, int field){
+  char t[24], hay[122]; snprintf(t,sizeof t," %s.%d ",path,field); snprintf(hay,sizeof hay," %s ",s->unk);
+  if (strstr(hay,t)) return;
+  t[strlen(t)-1]=0; nav_cat(s->unk,sizeof s->unk," ",t+1); }
 static void nav_set_maneuver(nav_state_t *s, int mv, const char *road){
   if (mv!=s->mv || strcmp(road,s->road)){ s->dist_m=-1; s->step_s=-1; s->disp_e3=-1; s->disp_unit=-1; }   /* new step: old distance is not this step's */
   s->mv=mv; s->side=mv>=0?nav_rich_side(mv):0; snprintf(s->road,sizeof s->road,"%s",road); }
@@ -156,9 +183,10 @@ static int64_t sx64(uint64_t v){ return (int64_t)v; }
 
 static int nav_msg_status(nav_state_t *s, pb_t b){
   int f,w; uint64_t v=0; pb_t sub; int r; long st=-1;
-  while ((r=pb_next(&b,&f,&w,&v,&sub))>0) if (f==1 && w==0) st=(long)v;
-  if (r<0 || st<0 || st>2) return -1;
-  int was=s->active; s->active = st==1;
+  while ((r=pb_next(&b,&f,&w,&v,&sub))>0){ if (f==1 && w==0) st=(long)v; else nav_unk(s,"3",f); }
+  if (r<0 || st<0 || st>3) return -1;
+  s->rerouting = st==3;                    /* REROUTING: still guiding */
+  int was=s->active; s->active = st==1 || st==3;
   if (!s->active) nav_reset_route(s);
   else if (was!=1) nav_reset_route(s);   /* a new route starts clean */
   return 0; }
@@ -209,8 +237,6 @@ static long nav_distance2(pb_t b, long *de3, int *du){
     if (nd && u>=1 && u<=7){ *de3=ip*1000+fr; *du=(int)u; } }
   return (m>=0 && m<=10000000) ? (long)m : -1; }
 static long nav_distance(pb_t b){ return nav_distance2(b,NULL,NULL); }
-static void nav_cat(char *o, size_t cap, const char *sep, const char *t){
-  size_t l=strlen(o); if (l+strlen(sep)+strlen(t)+1 >= cap) return; if (l) strcat(o,sep); strcat(o,t); }
 static void nav_eta(nav_state_t *s, const char *eta){
   /* accept only a plain local "H:MM" / "HH:MM" (a 12 h "6:46 PM" form is kept only if it parses to 0..hh:mm..59) */
   int hh=-1, mm=-1; char ap[4]=""; s->eta_hhmm[0]=0;
@@ -233,78 +259,109 @@ static void nav_resolve_dest(nav_state_t *s){
   if (i>=s->np7) i=s->np7-1;
   s->dest_m=s->pm[i]; s->eta_s=s->ps[i]; nav_eta(s,s->pe[i]);
   if (s->nd6>0) snprintf(s->dest_name,sizeof s->dest_name,"%s",s->dname[i<s->nd6?i:s->nd6-1]); }
+typedef struct { int type, exit_no, angle, have_road; char road[NAV_STR], cue[NAV_STR], lanes[80]; } nav_step_t;
 static int nav_msg_state(nav_state_t *s, pb_t b){
-  int f,w; uint64_t v=0; pb_t sub; int r, steps=0, type=-1, rexit=-1, rangle=-1, nd=0; char road[NAV_STR]="", cue[NAV_STR]="", dest[NAV_STR]=""; int have_road=0;
-  char lanes[80]="", dests[200]="";
+  int f,w; uint64_t v=0; pb_t sub; int r, steps=0, nd=0; char dest[NAV_STR]="", dests[200]="", more[96]="";
+  nav_step_t st[3], junk;                  /* steps 1..3; any further step is parsed (validated, discovery) into junk */
+  st[0].type=st[0].exit_no=st[0].angle=-1; st[0].have_road=0; st[0].road[0]=st[0].cue[0]=st[0].lanes[0]=0;
   while ((r=pb_next(&b,&f,&w,&v,&sub))>0){
-    if (f==1 && w==2){                                   /* step: only the first one is the next maneuver */
-      if (steps++) continue;
-      pb_t st=sub; int f2,w2; uint64_t v2=0; pb_t s2; int r2;
-      while ((r2=pb_next(&st,&f2,&w2,&v2,&s2))>0){
+    if (f==1 && w==2){                                   /* step: the first one is the next maneuver */
+      nav_step_t *p = steps==0 ? &st[0] : steps<3 ? &st[steps] : &junk;
+      p->type=p->exit_no=p->angle=-1; p->have_road=0; p->road[0]=p->cue[0]=p->lanes[0]=0;
+      int cut=0;                                         /* a lane list that does not fit becomes "!", never partial */
+      pb_t stp=sub; int f2,w2; uint64_t v2=0; pb_t s2; int r2;
+      while ((r2=pb_next(&stp,&f2,&w2,&v2,&s2))>0){
         if (f2==1 && w2==2){ pb_t m=s2; int f3,w3; uint64_t v3=0; pb_t s3; int r3;
           while ((r3=pb_next(&m,&f3,&w3,&v3,&s3))>0){
-            if (f3==1 && w3==0) type=(int)(v3<=100?v3:101);
-            else if (f3==2 && w3==0) rexit = v3<=50 ? (int)v3 : -1;            /* roundabout_exit_number */
-            else if (f3==3 && w3==0) rangle = v3<=360 ? (int)v3 : -1; }        /* roundabout_exit_angle */
+            if (f3==1 && w3==0) p->type=(int)(v3<=100?v3:101);
+            else if (f3==2 && w3==0) p->exit_no = v3<=50 ? (int)v3 : -1;        /* roundabout_exit_number */
+            else if (f3==3 && w3==0) p->angle = v3<=360 ? (int)v3 : -1;         /* roundabout_exit_angle */
+            else nav_unk(s,"6.1.1",f3); }
           if (r3<0) return -1; }
         else if (f2==3 && w2==2){ pb_t ln=s2; int f3,w3; uint64_t v3=0; pb_t s3; int r3; char one[24]="";   /* lane */
-          while ((r3=pb_next(&ln,&f3,&w3,&v3,&s3))>0) if (f3==1 && w3==2){
-            pb_t ld=s3; int f4,w4; uint64_t v4=0; pb_t s4; int r4; long shp=-1; int hl=0;
-            while ((r4=pb_next(&ld,&f4,&w4,&v4,&s4))>0){ if (f4==1 && w4==0) shp=(long)(v4<=99?v4:99); else if (f4==2 && w4==0) hl=v4!=0; }
-            if (r4<0) return -1;
-            char t[8]; snprintf(t,sizeof t,"%ld%s",shp,hl?"*":""); nav_cat(one,sizeof one,"+",t); }
+          while ((r3=pb_next(&ln,&f3,&w3,&v3,&s3))>0){
+            if (f3==1 && w3==2){ pb_t ld=s3; int f4,w4; uint64_t v4=0; pb_t s4; int r4; long shp=-1; int hl=0;
+              while ((r4=pb_next(&ld,&f4,&w4,&v4,&s4))>0){
+                if (f4==1 && w4==0) shp=(long)(v4<=99?v4:99); else if (f4==2 && w4==0) hl=v4!=0; else nav_unk(s,"6.1.3.1",f4); }
+              if (r4<0) return -1;
+              char t[8]; snprintf(t,sizeof t,"%ld%s",shp,hl?"*":""); if (!nav_cat(one,sizeof one,"+",t)) cut=1; }
+            else nav_unk(s,"6.1.3",f3); }
           if (r3<0) return -1;
-          nav_cat(lanes,sizeof lanes,"|",one[0]?one:"?"); }
+          if (!nav_cat(p->lanes,sizeof p->lanes,"|",one[0]?one:"?")) cut=1; }
         else if (f2==2 && w2==2){ pb_t rd=s2; int f3,w3; uint64_t v3=0; pb_t s3; int r3;
-          while ((r3=pb_next(&rd,&f3,&w3,&v3,&s3))>0) if (f3==1 && w3==2){ pb_str(&s3,road,sizeof road); have_road=1; }
+          while ((r3=pb_next(&rd,&f3,&w3,&v3,&s3))>0){ if (f3==1 && w3==2){ pb_str(&s3,p->road,sizeof p->road); p->have_road=1; } else nav_unk(s,"6.1.2",f3); }
           if (r3<0) return -1; }
         else if (f2==4 && w2==2){ pb_t c=s2; int f3,w3; uint64_t v3=0; pb_t s3; int r3;
-          while ((r3=pb_next(&c,&f3,&w3,&v3,&s3))>0) if (f3==1 && w3==2 && !cue[0]) pb_str(&s3,cue,sizeof cue);
-          if (r3<0) return -1; } }
-      if (r2<0) return -1; }
+          while ((r3=pb_next(&c,&f3,&w3,&v3,&s3))>0){ if (f3==1 && w3==2){ if (!p->cue[0]) pb_str(&s3,p->cue,sizeof p->cue); } else nav_unk(s,"6.1.4",f3); }
+          if (r3<0) return -1; }
+        else nav_unk(s,"6.1",f2); }
+      if (cut) snprintf(p->lanes,sizeof p->lanes,"!");
+      if (r2<0) return -1;
+      if (steps==1 || steps==2){                         /* steps 2 and 3: "type:road" into more */
+        if (p->type>42) p->type=-1;
+        char nm[40], it[56]; snprintf(nm,sizeof nm,"%s",p->have_road?p->road:p->cue); snprintf(it,sizeof it,"%d:%s",p->type,nm);
+        nav_cat(more,sizeof more,"|",it); }
+      steps++; }
     else if (f==2 && w==2){                              /* destination list: the LAST item is the final destination */
       pb_t d=sub; int f2,w2; uint64_t v2=0; pb_t s2; int r2; char a[NAV_STR]=""; long cw=-1, cwh=-1, cs=-1;
       while ((r2=pb_next(&d,&f2,&w2,&v2,&s2))>0){
         if (f2==1 && w2==2) pb_str(&s2,a,sizeof a);
         else if (f2==2 && w2==2){ pb_t c=s2; int f3,w3; uint64_t v3=0; pb_t s3; int r3; cw=0;   /* charging station */
-          while ((r3=pb_next(&c,&f3,&w3,&v3,&s3))>0){ int64_t x=sx64(v3); if (w3!=0) continue;
-            if (f3==1) cwh = (x>=0 && x<=1000000) ? (long)x : -1; else if (f3==2) cw = (x>=0 && x<=2000000) ? (long)x : -1; else if (f3==3) cs = (x>=0 && x<=864000) ? (long)x : -1; }
-          if (r3<0) return -1; } }
+          while ((r3=pb_next(&c,&f3,&w3,&v3,&s3))>0){ int64_t x=sx64(v3);
+            if (w3==0 && f3==1) cwh = (x>=0 && x<=1000000) ? (long)x : -1;
+            else if (w3==0 && f3==2) cw = (x>=0 && x<=2000000) ? (long)x : -1;
+            else if (w3==0 && f3==3) cs = (x>=0 && x<=864000) ? (long)x : -1;
+            else nav_unk(s,"6.2.2",f3); }
+          if (r3<0) return -1; }
+        else nav_unk(s,"6.2",f2); }
       if (r2<0) return -1;
       if (nd<8){ snprintf(s->dname[nd],NAV_STR,"%s",a); s->dchg_w[nd]=cw; s->dchg_wh[nd]=cwh; s->dchg_s[nd]=cs; }
       nd++; nav_cat(dests,sizeof dests," | ",a[0]?a:"?");
-      snprintf(dest,sizeof dest,"%s",a); } }
+      snprintf(dest,sizeof dest,"%s",a); }
+    else nav_unk(s,"6",f); }
   if (r<0) return -1;
   s->fmt=2;
   if (s->active==-1) s->active=1;          /* rich state with no status message yet = guidance running */
-  s->rich=type;
-  nav_set_maneuver(s, steps ? (type>=0 && type<=42 ? type : -1) : -1, have_road ? road : cue);
-  s->angle=rangle; s->exit_no=rexit;          /* maneuver 2/3 = roundabout exit number / angle (AAP 1.6) */
+  s->rich=st[0].type;
+  nav_set_maneuver(s, steps ? (st[0].type>=0 && st[0].type<=42 ? st[0].type : -1) : -1, st[0].have_road ? st[0].road : st[0].cue);
+  s->angle=st[0].angle; s->exit_no=st[0].exit_no;   /* maneuver 2/3 = roundabout exit number / angle (AAP 1.6) */
   snprintf(s->dest_name,sizeof s->dest_name,"%s",dest);
-  snprintf(s->cue,sizeof s->cue,"%s",cue); snprintf(s->lanes,sizeof s->lanes,"%s",lanes);
+  snprintf(s->cue,sizeof s->cue,"%s",st[0].cue); snprintf(s->lanes,sizeof s->lanes,"%s",st[0].lanes);
+  s->nsteps=steps; snprintf(s->more,sizeof s->more,"%s",more);
+  for (int k=0;k<2;k++){
+    if (k+1<steps){ const nav_step_t *p=&st[k+1]; s->mvn[k]=p->type; snprintf(s->roadn[k],sizeof s->roadn[k],"%s",p->have_road?p->road:p->cue);
+      snprintf(s->lanesn[k],sizeof s->lanesn[k],"%s",p->lanes); s->exitn[k]=p->exit_no; s->anglen[k]=p->angle; }
+    else { s->mvn[k]=-1; s->roadn[k][0]=0; s->lanesn[k][0]=0; s->exitn[k]=-1; s->anglen[k]=-1; } }
   snprintf(s->dests,sizeof s->dests,"%s",dests); s->ndest=nd; s->nd6 = nd<8?nd:8;   /* the phone sends the whole state each time */
   nav_resolve_dest(s);
   return 0; }
 static int nav_msg_pos(nav_state_t *s, pb_t b){
   int f,w; uint64_t v=0; pb_t sub; int r; long sm=-1, ss=-1, dm=-1, ds=-1, de3=-1, first=-1; int du=-1, nd=0; char eta[16]=""; int have_dest=0;
-  char wps[200]="";
+  char wps[200]="", cr[NAV_STR]="";
   while ((r=pb_next(&b,&f,&w,&v,&sub))>0){
     if (f==1 && w==2){ pb_t st=sub; int f2,w2; uint64_t v2=0; pb_t s2; int r2;
       while ((r2=pb_next(&st,&f2,&w2,&v2,&s2))>0){
         if (f2==1 && w2==2){ long m=nav_distance2(s2,&de3,&du); if (m==-2) return -1; sm=m; }
-        else if (f2==2 && w2==0){ int64_t t=sx64(v2); ss=(t>=0&&t<=864000)?(long)t:-1; } }
+        else if (f2==2 && w2==0){ int64_t t=sx64(v2); ss=(t>=0&&t<=864000)?(long)t:-1; }
+        else nav_unk(s,"7.1",f2); }
       if (r2<0) return -1; }
     else if (f==2 && w==2){ pb_t d=sub; int f2,w2; uint64_t v2=0; pb_t s2; int r2; long m=-1, t=-1; char e[16]="";
       while ((r2=pb_next(&d,&f2,&w2,&v2,&s2))>0){
         if (f2==1 && w2==2){ long x=nav_distance(s2); if (x==-2) return -1; m=x; }
         else if (f2==2 && w2==2) pb_str(&s2,e,sizeof e);
-        else if (f2==3 && w2==0){ int64_t x=sx64(v2); t=(x>=0&&x<=864000)?(long)x:-1; } }
+        else if (f2==3 && w2==0){ int64_t x=sx64(v2); t=(x>=0&&x<=864000)?(long)x:-1; }
+        else nav_unk(s,"7.2",f2); }
       if (r2<0) return -1;
       char wp[48]; snprintf(wp,sizeof wp,"%ld/%s/%ld",m,e[0]?e:"-",t); nav_cat(wps,sizeof wps,";",wp);
       if (nd<8){ s->pm[nd]=m; s->ps[nd]=t; snprintf(s->pe[nd],sizeof s->pe[nd],"%s",e); }
       if (!nd++) first=m;
-      dm=m; ds=t; snprintf(eta,sizeof eta,"%s",e); have_dest=1; } }   /* last item wins = final destination */
+      dm=m; ds=t; snprintf(eta,sizeof eta,"%s",e); have_dest=1; }   /* last item wins = final destination */
+    else if (f==3 && w==2){ pb_t c=sub; int f2,w2; uint64_t v2=0; pb_t s2; int r2;     /* current road */
+      while ((r2=pb_next(&c,&f2,&w2,&v2,&s2))>0){ if (f2==1 && w2==2) pb_str(&s2,cr,sizeof cr); else nav_unk(s,"7.3",f2); }
+      if (r2<0) return -1; }
+    else nav_unk(s,"7",f); }
   if (r<0) return -1;
+  snprintf(s->cur_road,sizeof s->cur_road,"%s",cr);
   s->fmt=2;
   if (s->active==-1) s->active=1;
   s->dist_m=sm; s->step_s=ss; s->disp_e3=de3; s->disp_unit=du;
@@ -375,15 +432,21 @@ static size_t json_esc(char *o, size_t cap, const char *s){
    in-place rewrite) ignores the record. M = CLOCK_MONOTONIC ms (system-wide, used for freshness), T = wall ms. */
 static int nav_json(const nav_state_t *s, char *o, size_t cap, unsigned long rec, long mono_ms, long wall_ms, long msg_age_ms, int link, unsigned long gen){
   char road[2*NAV_STR+8], dn[2*NAV_STR+8], eta[24], cue[2*NAV_STR+8], ln[170], ds[410], wp[410];
+  char mo[2*96+8], r2[2*48+8], r3[2*48+8], l2[170], l3[170], cr[2*NAV_STR+8], uk[2*120+10];
+  json_esc(r2,sizeof r2,s->roadn[0]); json_esc(r3,sizeof r3,s->roadn[1]); json_esc(l2,sizeof l2,s->lanesn[0]); json_esc(l3,sizeof l3,s->lanesn[1]);
+  json_esc(cr,sizeof cr,s->cur_road); json_esc(uk,sizeof uk,s->unk);
   json_esc(road,sizeof road,s->road); json_esc(dn,sizeof dn,s->dest_name); json_esc(eta,sizeof eta,s->eta_hhmm);
   json_esc(cue,sizeof cue,s->cue); json_esc(ln,sizeof ln,s->lanes); json_esc(ds,sizeof ds,s->dests); json_esc(wp,sizeof wp,s->wps);
+  json_esc(mo,sizeof mo,s->more);
   return snprintf(o,cap,
     "{\"seq\":%lu,\"T\":%ld,\"M\":%ld,\"src\":\"aa\",\"gen\":%lu,\"link\":%d,\"active\":%d,\"mv\":%d,\"maneuver\":\"%s\",\"turn_side\":\"%s\","
     "\"distance_m\":%ld,\"step_s\":%ld,\"road\":\"%s\",\"dest_m\":%ld,\"eta_s\":%ld,\"eta_hhmm\":\"%s\",\"dest_name\":\"%s\","
     "\"fmt\":%d,\"ev\":%d,\"rich\":%d,\"angle\":%d,\"exit\":%d,\"disp_e3\":%ld,\"disp_unit\":%d,"
-    "\"cue\":\"%s\",\"lanes\":\"%s\",\"ndest\":%d,\"next_m\":%ld,\"dests\":\"%s\",\"wps\":\"%s\",\"dchg\":\"%s\",\"next_charger\":%d,\"dest_kind\":\"%s\",\"aap\":\"%d.%d\","
+    "\"cue\":\"%s\",\"lanes\":\"%s\",\"nsteps\":%d,\"more\":\"%s\",\"mv2\":%d,\"road2\":\"%s\",\"lanes2\":\"%s\",\"exit2\":%d,\"angle2\":%d,"
+    "\"mv3\":%d,\"road3\":\"%s\",\"lanes3\":\"%s\",\"exit3\":%d,\"angle3\":%d,\"cur_road\":\"%s\",\"unk\":\"%s\",\"ndest\":%d,\"next_m\":%ld,\"dests\":\"%s\",\"wps\":\"%s\",\"dchg\":\"%s\",\"next_charger\":%d,\"dest_kind\":\"%s\",\"rerouting\":%d,\"aap\":\"%d.%d\","
     "\"msg_age_ms\":%ld,\"n\":[%lu,%lu,%lu,%lu,%lu],\"bad\":%lu,\"end\":%lu}\n",
     rec, wall_ms, mono_ms, gen, link, s->active==1, s->mv, nav_type_name(s->mv), s->side==1?"L":s->side==2?"R":"",
     s->dist_m, s->step_s, road, s->dest_m, s->eta_s, eta, dn,
-    s->fmt, s->ev, s->rich, s->angle, s->exit_no, s->disp_e3, s->disp_unit, cue, ln, s->ndest, s->next_m, ds, wp, s->dchg, s->next_chg, s->dest_kind, s->aap_major, s->aap_minor, msg_age_ms, s->n[0],s->n[1],s->n[2],s->n[3],s->n[4], s->bad, rec); }
+    s->fmt, s->ev, s->rich, s->angle, s->exit_no, s->disp_e3, s->disp_unit, cue, ln, s->nsteps, mo, s->mvn[0], r2, l2, s->exitn[0], s->anglen[0],
+    s->mvn[1], r3, l3, s->exitn[1], s->anglen[1], cr, uk, s->ndest, s->next_m, ds, wp, s->dchg, s->next_chg, s->dest_kind, s->rerouting, s->aap_major, s->aap_minor, msg_age_ms, s->n[0],s->n[1],s->n[2],s->n[3],s->n[4], s->bad, rec); }
 #endif

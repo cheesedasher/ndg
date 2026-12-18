@@ -12,8 +12,15 @@ STAGE=${1:-unnamed}; OUTF=/tmp/.ndg_aa_notice.log; KEY=APP_PROJECTION_AA_INITPOP
 LST=/tmp/.ndg_aa_notice.files
 up(){ cut -d' ' -f1 /proc/uptime 2>/dev/null; }
 {
-  if [ ! -s "$LST" ]; then   # find the backing file(s) once per boot (small partitions; grep -l stops at the first hit)
-    for d in /Data/mnt-wt /Data/mnt-c /Data/mnt-backup; do [ -d "$d" ] && grep -rl "$KEY" "$d" 2>/dev/null; done > "$LST"
+  if [ ! -s "$LST" ]; then   # the backing file(s), once per boot
+    # Known locations first (on-car: AppProjection's own .itz stores + their backups). The old recursive grep read every
+    # byte of /Data/mnt-wt, mnt-c and mnt-backup and took 50-100 s on a fresh boot; now only with developer tools and
+    # only when none of the known files holds the key.
+    for f in /Data/mnt-wt/AppProjection/*.itz /Data/mnt-backup/_Data_mnt_wt_AppProjection_*.itz; do
+      [ -f "$f" ] && grep -q "$KEY" "$f" 2>/dev/null && echo "$f"; done > "$LST"
+    if [ ! -s "$LST" ] && [ "${DEBUG_TOOLS:-$(sed -n 's/^DEBUG_TOOLS=\([0-9]*\).*/\1/p' /tmp/.ndg_settings.conf 2>/dev/null | head -n 1)}" = 1 ]; then
+      for d in /Data/mnt-wt /Data/mnt-c /Data/mnt-backup; do [ -d "$d" ] && grep -rl "$KEY" "$d" 2>/dev/null; done > "$LST"
+    fi
   fi
   n=0
   while read -r f; do

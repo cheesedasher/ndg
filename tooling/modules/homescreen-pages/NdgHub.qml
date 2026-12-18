@@ -51,6 +51,13 @@ Item {
     // Polled at 100 ms only while a page that animates them is open (the car's QML JS runs interpreter-only).
     property var f: ({})
     property bool fastOn: page === "NdgSpeed.qml" || page === "NdgAdas.qml" || page === "NdgBattery.qml"
+    // the fast (high-rate can1) CAN data was never seen on this car (ndg_canrx FAST_SEEN 0, after 10 s of CAN data): the
+    // pages fall back to the slow feed (can0 / vendor values, on change). "" = fine or no CAN data yet. One short line.
+    function fastNote() {
+        if (!hub.cLive || !hub.c || hub.c.FAST_SEEN !== 0 || (hub.c.T || 0) < 10000) return ""
+        return hub.c.FAST_SRC === "slow" ? "fast CAN data not detected on this car: values update slowly or may be missing"
+                                         : "fast CAN data not detected on this car: values may be missing"
+    }
     function readFast() {
         var x = new XMLHttpRequest()
         x.onreadystatechange = function() { if (x.readyState === XMLHttpRequest.DONE) { try { var o = JSON.parse(x.responseText); if (o && o.T !== undefined) hub.f = o } catch (e) {} } }
@@ -83,15 +90,22 @@ Item {
     // developer tools (MODULES.conf `debug = 1`, listed in build json "dbgmods"): hidden unless DEBUG_TOOLS=1 (re-read every 2 s)
     property bool dbgOn: false
     function isDbg(k) { return !!(hub.bj && hub.bj.dbgmods && hub.bj.dbgmods.indexOf(k) >= 0) }
+    // untested features (MODULES.conf `untested = 1`, build json "untmods"): hidden unless TRY_UNTESTED=1 (NDG Settings › Untested features)
+    property bool untOn: false
+    function isUnt(k) { return !!(hub.bj && hub.bj.untmods && hub.bj.untmods.indexOf(k) >= 0) }
     function feat(k) { if (hub.isDbg(k) && !hub.dbgOn) return false
+                       if (hub.isUnt(k) && !hub.untOn) return false
                        return !hub.feats || hub.feats.indexOf("all") >= 0 || hub.feats.indexOf(k) >= 0 }
     // labels: CAN ids / sources / raw status on the dashboards = setting UI_SHOW_CAN_IDS (Tweaks), default = the build's
     // debug_labels; technical pages (ndg_nav.json "x":1) always show them. Re-read every 2 s, so the toggle is live.
     property bool buildDebug: !bj || bj.debug !== 0 || dbgOn
     property int showIds: -1
+    property int batPsrc: 0                // BAT_PSRC (NDG Settings): Battery page power 0 auto (pack, else motor) / 1 pack / 2 motor
     Timer { interval: 2000; running: true; repeat: true; triggeredOnStart: true
         onTriggered: hub.readTo("/tmp/.ndg_settings.conf", function(t) { var m = t.match(/^UI_SHOW_CAN_IDS=(\d)/m); hub.showIds = m ? Number(m[1]) : -1
-                                                                           var d = t.match(/^DEBUG_TOOLS=(\d)/m); hub.dbgOn = !!(d && d[1] === "1") }) }
+                                                                           var d = t.match(/^DEBUG_TOOLS=(\d)/m); hub.dbgOn = !!(d && d[1] === "1")
+                                                                           var u = t.match(/^TRY_UNTESTED=(\d)/m); hub.untOn = !!(u && u[1] === "1")
+                                                                           var b = t.match(/^BAT_PSRC=(\d)/m); hub.batPsrc = b ? Number(b[1]) : 0 }) }
     property bool pageTech: { var ps = hub.nav.pages || []; for (var i = 0; i < ps.length; i++) if (ps[i].p === hub.page) return ps[i].x === 1; return false }
     property bool debug: pageTech || (showIds >= 0 ? showIds === 1 : buildDebug)
     function dl(s) { return hub.debug ? String(s) : NT.clean(s) }      // a label with technical detail -> user version

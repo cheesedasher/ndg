@@ -56,10 +56,17 @@ phone ──AA──► AppProjection (factory) ── libreceiver-lib Navigatio
    as a test aid. That covers arrow + bar, `0x1E7` (only with a destination distance AND a phone ETA: the phone's local `HH:MM`,
    else now + `time_to_arrival`), and street (F0) / destination name (F4 00), UTF-8 → UTF-16LE, ≤ 80 B. Distance shown = **what
    Maps displays** (0x8005 `display_distance_e3` + unit). Without it, own rounding: metres up to 900 m, km with one decimal above.
-   Near/far: near below 400 m, back to far only at ≥ 450 m. Bar = ceil(m×100/400) from the real metres, 0 far.
+   Near/far (Inster, 0x115 in the factory navigation's own layout, `AA_TBT_APPNAVI=1`): near below 600 m, back to far
+   only above 800 m, and a switch at most every 4 s, so the junction diagram doesn't flip-flop. Far frames carry no
+   direction (`FF`), as the factory navigation's do (capture 193001); near frames carry the direction and the approach bar.
    Smoothing per step: decreases and jumps (> 50 m and > 20 %) are shown at once; a small increase (GPS jitter) only after 3 s.
-   A step without a cluster arrow, or without a distance yet (depart / re-route blips), keeps the last arrow ≤ 2.5 s, then
-   the arrow is cleared. If not OK and something is shown: `0x115 08 00 00 00 00 00 00 F0` ×2 + bar 0 (the approved nav-clear, exempt), then
+   **Far turns and missing distances:** Android Auto often sends a step with no distance (far from the turn, on long
+   straights, or a torn message), so a far turn may show its arrow with the last known distance, or none, rather than a
+   live countdown; that data isn't sent by the phone. Rather than flicker to the "no turn" frame, the follower keeps a
+   known arrow for up to `AA_TBT_HOLD_S` (600 s) while far, but only briefly near a junction (≤ 8 s; ≤ 2.5 s under 60 m).
+   A step with no cluster arrow (depart / re-route blips) keeps the last arrow ≤ 2.5 s, then it is cleared.
+   3D-High cars get the same frames translated by `to3g()` (0x4CC / 0x640 / 0x4E8, IONIQ 6 layout: far km form
+   `01 00 F1 70` = 1.7 km); `AA_TBT_FAR3D=1` tries the Ioniq 5 report's 100 m-step layout instead (unconfirmed). If not OK and something is shown: `0x115 08 00 00 00 00 00 00 F0` ×2 + bar 0 (the approved nav-clear, exempt), then
    idle with no TX and no lock. SIGTERM (STOP / unplug watchdogs) → the same clear. Holds the exclusive TX lock only while
    showing (a CAN TX page test meanwhile gets BUSY).
 3. **Glue**: `modules/aa-cluster-tbt/aa-cluster-tbt/arm.sh` (inject + start follower; `NDG_REVERT=1` = stop + disarm),

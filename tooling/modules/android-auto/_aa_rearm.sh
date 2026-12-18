@@ -2,13 +2,15 @@
 # advertised services / screen density at connection time. So: after AppProjection restarts, re-arm whatever is
 # enabled; and a patch switched on while a phone is connected needs one reconnect to take effect.
 # Needs: $L (log), $NDG_DIR (payloads dir). Reads /tmp/.ndg_settings.conf. RAM-only like the modules it starts.
+. "$NDG_MODS/android-auto/_aa_state.sh"
 _aa_set(){ sed -n "s/^$1=\([0-9]*\).*/\1/p" /tmp/.ndg_settings.conf 2>/dev/null | head -n 1; }
-# 0 = a phone session is up right now. Wireless: our wireless-AA status says the phone's TCP is connected. Wired: AppProjection
-# holds a USB device node open (the AA accessory link goes through libusb on /dev/bus/usb).
+# 0 = a phone session is up right now. Wireless: our wireless-AA status says the phone's TCP is connected. Wired: a phone is
+# on the bus in Android accessory mode AND AppProjection holds a USB device node open (the AA accessory link goes through
+# libusb on /dev/bus/usb). The fd alone is not enough: AppProjection holds USB nodes with no phone (the NDG stick).
 aa_session_active(){
   _p=$(pidof AppProjection 2>/dev/null | cut -d' ' -f1)
-  grep -q 'PHONE_TCP_CONNECTED\|PHONE CONNECTED' /tmp/.ndg_aa_status 2>/dev/null && [ -f /tmp/.ndg_aa76.pid ] && { AA_SESSION=wireless; return 0; }
-  [ -n "$_p" ] && ls -l "/proc/$_p/fd" 2>/dev/null | grep -q '/dev/bus/usb/' && { AA_SESSION=wired; return 0; }
+  aa_connected && { AA_SESSION=wireless; return 0; }   # live instance + phone socket / device type (_aa_state.sh)
+  [ -n "$_p" ] && aa_aoa_present && ls -l "/proc/$_p/fd" 2>/dev/null | grep -q '/dev/bus/usb/' && { AA_SESSION=wired; return 0; }
   AA_SESSION=none; return 1; }
 # >>> mod:ev-model
 # EV model is the Inster's: payload.sh writes EV_MODEL_OK=0 to /tmp/.ndg_car.conf on another car (release: also when the
@@ -17,8 +19,8 @@ aa_ev_ok(){ ! grep -q '^EV_MODEL_OK=0' /tmp/.ndg_car.conf 2>/dev/null; }
 # <<< mod:ev-model
 # wireless AA possible on this head unit? (no Wi-Fi chip = pcb_version 11/12 -> core/_support.sh writes AA_WIRELESS_OK=0)
 aa_wireless_ok(){ ! grep -q '^AA_WIRELESS_OK=0' /tmp/.ndg_car.conf 2>/dev/null; }
-# the helper in AppProjection is wanted for the USB cable too when a size / notice / auto-open choice is set
-aa_wired_wanted(){ _d=$(_aa_set AA_DPI); { [ -n "$_d" ] && [ "$_d" != 240 ]; } || [ "$(_aa_set AA_NOTICE_SKIP)" = 1 ] || [ "$(_aa_set AA_AUTO_OPEN)" = 1 ]; }
+# the helper in AppProjection is wanted for the USB cable too when a size / notice / auto-open / navigation-priority choice is set
+aa_wired_wanted(){ _d=$(_aa_set AA_DPI); _f=$(_aa_set AA_NAV_FOCUS); { [ -n "$_d" ] && [ "$_d" != 240 ]; } || [ "$(_aa_set AA_NOTICE_SKIP)" = 1 ] || [ "$(_aa_set AA_AUTO_OPEN)" = 1 ] || { [ -n "$_f" ] && [ "$_f" != 0 ]; }; }
 aa_helper_loaded(){ _p=$(pidof AppProjection 2>/dev/null | cut -d' ' -f1); [ -n "$_p" ] && grep -q ndg_aa_native.so /proc/$_p/maps 2>/dev/null; }
 # wired-only helper (76 NDG_AA_MODE=wired): DPI / notice / auto-open over the cable, no hotspot. $1 = seconds to wait for AppProjection
 aa_wired_start(){ [ -f "$NDG_MODS/android-auto/wireless.sh" ] || return 1

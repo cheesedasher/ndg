@@ -4,6 +4,12 @@
 Confirm stays greyed out for a while, then you have to press it. With this module on, it is pressed the moment the
 car enables it. Toggle: hub › Tweaks › Startup › **Startup notice**. Stick setting `STARTUP_CONFIRM` (default **1**).
 
+**Needs NDG to start before the notice appears.** The app compiles the notice the first time it shows it; our copy must
+be in place before then, and nothing can change it afterwards until the next boot. With the normal USB start NDG is
+there in time. When **usb2root** starts NDG (about 43–50 s after boot) the notice has usually been compiled already, so
+the log says `overlay loaded: NO` and you press Confirm yourself (reported on an EV6 by ultragain). This is a limit of
+the method, not a bug that a code change can fix.
+
 ![Tweaks › Startup](img/tweaks-startup.jpg)
 
 ## What the notice is (our RE of fw 260128)

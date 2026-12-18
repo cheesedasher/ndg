@@ -5,6 +5,7 @@
 // Settings (stick ndg-settings.conf; a change = READ /tmp/.ndg_tap/aa/<KEY>_<value> + tap 62; the synth re-reads the
 // settings every 1 s, so they apply live): NSOUND_AUTO, NSOUND_PROFILE, NSOUND_VOL, NSOUND_POPS, NSOUND_SHIFTS, NSOUND_PADDLE,
 // v3 (right column scrolls): NSOUND_START, NSOUND_IDLE_S, NSOUND_LIFT, NSOUND_PRND.
+// v3.3: NSOUND_PUNCH, NSOUND_CRUISE_S, NSOUND_CRUISE_PCT, NSOUND_CRUISE_TOL (card "Loudness and cruising").
 // Live state: /tmp/.ndg_nsound.json (synth, 5 Hz: rpm, gear, load, overrun, event) + /tmp/.ndg_nsound_status (one line).
 // ES5 only (Qt 5.4 interpreter): var, no arrow functions.
 import QtQuick 2.3
@@ -57,16 +58,19 @@ Item {
                          : (s.st === "auto-stop" ? "Engine off (standing still)" : (s.st === "no-data" ? "No CAN data: silent" : s.st)))))
     property color tColor: !sLive ? (stLine.indexOf("error") === 0 ? "#F07A6A" : "#C9CDD2") : (s.st === "run" || s.st === "demo" ? "#5BD17A" : "#D9A441")
     property int mix: setting("NSOUND_MIX", 0)
-    property string sub: !sLive ? (stLine.indexOf("error") === 0 ? stLine.replace(/^error: /, "") : (mix > 0 ? "Experimental: the voice-prompt channel ducks or mutes other audio; changes apply at the next Start" : "Start, then pick Media › Sounds of Nature (silent while N Sound plays): radio mutes it"))
-                       : (s.st === "run" ? (mix > 0 ? "Voice channel (experimental): other audio is ducked while it plays" : "No sound? Pick Media › Sounds of Nature (it is silent now), or play Bluetooth / Android Auto music") : (s.st === "demo" ? "40 s scripted drive, parked" : (s.st === "tone" ? "Chime once a second; check radio, Bluetooth, Android Auto" : (s.st === "auto-stop" ? "Restarts when you press the accelerator or roll" : "Waiting for the CAN decoder"))))
+    property string sub: !sLive ? (stLine.indexOf("error") === 0 ? stLine.replace(/^error: /, "") : (mix > 0 ? "Experimental: the voice-prompt channel ducks or mutes other audio; changes apply at the next Start" : (pg.setting("NSOUND_SILENCE", 0) === 1 ? "Start, then pick Media › Sounds of Nature (silent while N Sound plays): radio mutes it" : "Start, then play Bluetooth / Android Auto / USB music: it mixes in (the radio mutes it)")))
+                       : (s.st === "run" ? (mix > 0 ? "Voice channel (experimental): other audio is ducked while it plays" : (pg.setting("NSOUND_SILENCE", 0) === 1 ? "No sound? Pick Media › Sounds of Nature (it is silent now), or play Bluetooth / Android Auto music" : "No sound? Play Bluetooth / Android Auto / USB music (the head unit only opens its output for its own sources)")) : (s.st === "demo" ? "40 s scripted drive, parked" : (s.st === "tone" ? "Chime once a second; check radio, Bluetooth, Android Auto" : (s.st === "auto-stop" ? "Restarts when you press the accelerator or roll" : "Waiting for the CAN decoder"))))
     property bool ev: s.pf === "Electric+"
     property string gearTxt: !sLive ? "–" : (s.prnd === 1 ? "P" : (s.prnd === 2 ? "R" : (ev ? "EV" : (s.prnd === 3 ? "N" : (s.g > 0 ? String(s.g) : "N")))))
-    property int curProf: setting("NSOUND_PROFILE", 0)
+    property int curProf: setting("NSOUND_PROFILE", 3)
     property int vol: setting("NSOUND_VOL", 50)
-    property int pops: setting("NSOUND_POPS", 1)
+    property int pops: setting("NSOUND_POPS", 0)
+    property int popVol: setting("NSOUND_POPVOL", 40)
 
     Text { x: 0; y: 0; text: "N Sound"; color: "#F4F5F6"; font.family: "HKMC_FONT_B"; font.pixelSize: 34 }
-    Text { x: 148; y: 12; text: "virtual engine · sound only, through the media speakers · RAM-only, off by default"; color: "#A3A8AE"; font.family: "HKMC_FONT_R"; font.pixelSize: 20 }
+    // fast CAN data never seen on this car (hub.fastNote(), ndg_canrx FAST_SEEN 0): the subtitle becomes a short amber note
+    Text { x: 148; y: 12; width: pg.width - 148; elide: Text.ElideRight; property string fn: pg.hub ? pg.hub.fastNote() : ""
+           text: fn !== "" ? fn : "virtual engine · sound only, through the media speakers · RAM-only, off by default"; color: fn !== "" ? "#D9A441" : "#A3A8AE"; font.family: "HKMC_FONT_R"; font.pixelSize: fn !== "" ? 18 : 20 }
 
     // ---------------- tachometer ----------------
     NdgCard {
@@ -86,7 +90,7 @@ Item {
                 c.lineWidth = 14; c.strokeStyle = "#2A2C31"; c.beginPath(); c.arc(cx, cy, r, a0, a0 + sw, false); c.stroke()
                 if (!pg.ev) { c.strokeStyle = "#6E2A26"; c.beginPath(); c.arc(cx, cy, r, ang(tach.red), a0 + sw, false); c.stroke() }
                 c.strokeStyle = tach.rpm >= tach.red && !pg.ev ? "#F07A6A" : "#5BD17A"; c.beginPath(); c.arc(cx, cy, r, a0, ang(tach.rpm), false); c.stroke()
-                c.fillStyle = "#7C8087"; c.font = "16px HKMC_FONT_R"; c.textAlign = "center"
+                c.fillStyle = "#7C8087"; c.font = "16px 'New HD2.1', sans-serif"; c.textAlign = "center"
                 for (var k = 0; k <= tach.scaleTop; k += 1000) {
                     var a = ang(k), major = pg.ev ? (k % 2000 === 0) : true
                     c.strokeStyle = k >= tach.red && !pg.ev ? "#D25A4E" : "#7C8087"; c.lineWidth = 3
@@ -124,11 +128,11 @@ Item {
     property real rw: pg.width - rx - 4
     Flickable {
         id: rf; x: pg.rx; y: 52; width: pg.rw; height: pg.height - 52 - 30; clip: true
-        contentWidth: width; contentHeight: behC.y + behC.height + 4; boundsBehavior: Flickable.StopAtBounds
+        contentWidth: width; contentHeight: louC.y + louC.height + 4; boundsBehavior: Flickable.StopAtBounds
     NdgCard {
         x: 0; y: 0; width: pg.rw; height: 156; title: "Play"; accent: pg.playing
-        help: "AUDIO PATH: 'Media mix' (recommended) plays inside the car's media sound: over Android Auto, Bluetooth or USB music it simply mixes in. 'Voice channel' (experimental) opens the channel nav prompts use: heard over the radio too, but it ducks or mutes whatever is under it, and on the car it left Android Auto media silent after a Stop. Media mix needs no channel: the head unit only sends its own sound to the speakers while one of its own media sources plays. FM radio does not count. While N Sound plays, Sounds of Nature is silent: pick Media › Sounds of Nature and you hear only the engine, at the volume knob's level. Bluetooth or Android Auto music also works (the engine mixes over it). Start follows the car until you tap Stop (pulling the stick no longer stops it; a reboot does). Demo plays a 40 s scripted drive (no driving needed). Test tone: a soft chime once a second for up to 5 minutes, to check the sound mixes over radio, Bluetooth and Android Auto, and with media paused. Volume and engine changes apply live."
-        // audio path (NSOUND_MIX): 0 silent Sounds of Nature, 1 navigation overlay (over any source), 2 Android Auto media mixing
+        help: "AUDIO PATH: 'Media mix' (recommended) plays inside the car's media sound: over Android Auto, Bluetooth or USB music it simply mixes in. 'Voice channel' (experimental) opens the channel nav prompts use: heard over the radio too, but it ducks or mutes whatever is under it, and on the car it left Android Auto media silent after a Stop. Media mix needs no channel: the head unit only sends its own sound to the speakers while one of its own media sources plays. FM radio does not count. With nothing playing, the head unit keeps its output closed: play some music, or set NSOUND_SILENCE=1 on the stick so Sounds of Nature is silent while N Sound plays and pick Media › Sounds of Nature. Bluetooth or Android Auto music also works (the engine mixes over it). Start follows the car until you tap Stop (pulling the stick no longer stops it; a reboot does). Demo plays a 40 s scripted drive (no driving needed). Test tone: a soft chime once a second for up to 5 minutes, to check the sound mixes over radio, Bluetooth and Android Auto, and with media paused. Volume and engine changes apply live."
+        // audio path (NSOUND_MIX): 0 media mix (silent Sounds of Nature only with NSOUND_SILENCE=1), 1 navigation overlay (over any source), 2 Android Auto media mixing
         Row { anchors.right: parent.right; y: -4; spacing: 6
             Text { anchors.verticalCenter: parent.verticalCenter; color: "#8A8F96"; font.family: "HKMC_FONT_R"; font.pixelSize: 16; text: "Audio" }
             Repeater { model: [ { v: 0, t: "Media mix" }, { v: 1, t: "Voice channel (exp.)" } ]
@@ -163,8 +167,8 @@ Item {
                     MouseArea { anchors.fill: parent; onClicked: pg.pick("NSOUND_PROFILE", index) } } } }
     }
     NdgCard {
-        x: 0; y: 156 + 12 + 174 + 12; width: pg.rw; height: 178; title: "Sound"; note: "50 % is plenty; the car's volume knob scales it too"
-        help: "Volume scales the engine (10-100 %). 50 % is about twice as loud as the old 100 %; above that a limiter keeps the peaks just under full scale, so it gets denser rather than distorted. The car's own volume knob still applies on top. Crackle: the pops and bangs on lift-off, on the overrun and on downshifts. Flywheel = how quickly the revs rise and fall when you rev it standing still (Light snaps back, Heavy lingers). Reverb = a little room sound around the engine (Cabin is subtle; the car adds its own). Switching off (auto stop / Stop) winds the engine down over about a second. Gearbox off = one long gear (rpm just follows speed). Paddles off = the regen paddles only change regen, as normal."
+        x: 0; y: 156 + 12 + 174 + 12; width: pg.rw; height: 226; title: "Sound"; note: "100 % is clean now; the car's volume knob scales it too"
+        help: "Volume scales the engine (10-100 %; 50 % is half of 100 %). 100 % is the loudest clean level: a gentle limiter keeps the peaks 3 dB under full scale so music mixed on top does not clip. The car's own volume knob still applies on top. Crackle: the pops and bangs on lift-off, on the overrun and on downshifts (off by default). Crackle volume is the bangs' own level (10-100 %, 40 % default), set separately from the engine; the engine volume still scales both. Flywheel = how quickly the revs rise and fall when you rev it standing still (Light snaps back, Heavy lingers). Reverb = a little room sound around the engine (Cabin is subtle; the car adds its own). Switching off (auto stop / Stop) winds the engine down over about a second. Gearbox off = one long gear (rpm just follows speed). Paddles off = the regen paddles only change regen, as normal."
         // volume
         Text { x: 0; y: 6; color: "#E6E8EA"; font.family: "HKMC_FONT_R"; font.pixelSize: 20; text: "Volume" }
         Row { x: 120; y: 0; spacing: 8
@@ -182,7 +186,18 @@ Item {
                 Rectangle { width: 80; height: 40; radius: 10; color: pg.pops === modelData.v ? "#2E7D3E" : "#2B2D33"; border.color: pg.pops === modelData.v ? "#4CAF62" : "#43464D"
                     Text { anchors.centerIn: parent; color: "#F4F5F6"; font.family: "HKMC_FONT_R"; font.pixelSize: 19; text: modelData.t }
                     MouseArea { anchors.fill: parent; onClicked: pg.pick("NSOUND_POPS", modelData.v) } } } }
-        // row 2: flywheel | reverb ; row 3: gearbox + paddle toggles (rows 44 px apart so all three fit)
+        // crackle volume (NSOUND_POPVOL): its own level, next to the crackle choice; dimmed while crackle is off
+        Text { x: (pg.rw - 36) / 2; y: 49; width: 92; elide: Text.ElideRight; color: "#E6E8EA"; font.family: "HKMC_FONT_R"; font.pixelSize: 20; text: "… volume"; opacity: pg.pops > 0 ? 1 : 0.5 }
+        Row { x: (pg.rw - 36) / 2 + 96; y: 42; spacing: 8; opacity: pg.pops > 0 ? 1 : 0.5
+            Rectangle { width: 52; height: 38; radius: 10; color: pdMa.pressed ? "#3A3D44" : "#2B2D33"; opacity: pg.popVol > 10 ? 1 : 0.35
+                Text { anchors.centerIn: parent; color: "#F4F5F6"; font.family: "HKMC_FONT_B"; font.pixelSize: 28; text: "−" }
+                MouseArea { id: pdMa; anchors.fill: parent; onClicked: { var v = Math.round(pg.popVol / 10) * 10 - 10; if (v >= 10) pg.pick("NSOUND_POPVOL", v) } } }
+            Text { width: 74; height: 38; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter; color: "#F4F5F6"; font.family: "HKMC_FONT_B"; font.pixelSize: 22; text: pg.popVol + " %" }
+            Rectangle { width: 52; height: 38; radius: 10; color: puMa.pressed ? "#3A3D44" : "#2B2D33"; opacity: pg.popVol < 100 ? 1 : 0.35
+                Text { anchors.centerIn: parent; color: "#F4F5F6"; font.family: "HKMC_FONT_B"; font.pixelSize: 28; text: "+" }
+                MouseArea { id: puMa; anchors.fill: parent; onClicked: { var v = Math.round(pg.popVol / 10) * 10 + 10; if (v <= 100) pg.pick("NSOUND_POPVOL", v) } } }
+            Text { height: 38; verticalAlignment: Text.AlignVCenter; visible: pg.pops === 0; color: "#8A8F96"; font.family: "HKMC_FONT_R"; font.pixelSize: 14; text: "crackle off" } }
+        // row 2: flywheel | crackle volume ; row 3: reverb ; row 4: gearbox + paddle toggles (rows 44 px apart)
         Text { x: 0; y: 49; color: "#E6E8EA"; font.family: "HKMC_FONT_R"; font.pixelSize: 20; text: "Flywheel" }
         Row { x: 120; y: 42; spacing: 8
             Repeater { model: [ { v: 1, t: "Light" }, { v: 2, t: "Medium" }, { v: 3, t: "Heavy" } ]
@@ -190,16 +205,16 @@ Item {
                     width: 96; height: 38; radius: 10; color: sel ? "#2E7D3E" : "#2B2D33"; border.color: sel ? "#4CAF62" : "#43464D"
                     Text { anchors.centerIn: parent; color: "#F4F5F6"; font.family: "HKMC_FONT_R"; font.pixelSize: 18; text: modelData.t }
                     MouseArea { anchors.fill: parent; onClicked: pg.pick("NSOUND_FLY", modelData.v) } } } }
-        Text { x: (pg.rw - 36) / 2; y: 49; color: "#E6E8EA"; font.family: "HKMC_FONT_R"; font.pixelSize: 20; text: "Reverb" }
-        Row { x: (pg.rw - 36) / 2 + 96; y: 42; spacing: 6
+        Text { x: 0; y: 93; color: "#E6E8EA"; font.family: "HKMC_FONT_R"; font.pixelSize: 20; text: "Reverb" }
+        Row { x: 120; y: 86; spacing: 6
             Repeater { model: [ { v: 0, t: "Off" }, { v: 1, t: "Cabin" }, { v: 2, t: "Room" }, { v: 3, t: "Hall" } ]
                 Rectangle { property bool sel: pg.setting("NSOUND_REVERB", 1) === modelData.v
-                    width: Math.min(86, ((pg.rw - 36) / 2 - 96 - 18) / 4); height: 38; radius: 10; color: sel ? "#2E7D3E" : "#2B2D33"; border.color: sel ? "#4CAF62" : "#43464D"
+                    width: Math.min(86, ((pg.rw - 36) / 2 - 120 - 18) / 4); height: 38; radius: 10; color: sel ? "#2E7D3E" : "#2B2D33"; border.color: sel ? "#4CAF62" : "#43464D"
                     Text { anchors.centerIn: parent; color: "#F4F5F6"; font.family: "HKMC_FONT_R"; font.pixelSize: 18; text: modelData.t }
                     MouseArea { anchors.fill: parent; onClicked: pg.pick("NSOUND_REVERB", modelData.v) } } } }
         Repeater {
             model: [ { k: "NSOUND_SHIFTS", t: "Gearbox", x: 0 }, { k: "NSOUND_PADDLE", t: "Paddles", x: 1 } ]
-            Item { x: modelData.x * ((pg.rw - 36) / 2); y: 84; width: (pg.rw - 36) / 2 - 24; height: 44
+            Item { x: modelData.x * ((pg.rw - 36) / 2); y: 130; width: (pg.rw - 36) / 2 - 24; height: 44
                 Column { y: 0; width: parent.width - 96
                     Text { width: parent.width; elide: Text.ElideRight; color: "#E6E8EA"; font.family: "HKMC_FONT_R"; font.pixelSize: 19; text: modelData.t }
                     Text { width: parent.width; elide: Text.ElideRight; color: "#8A8F96"; font.family: "HKMC_FONT_R"; font.pixelSize: 14
@@ -207,13 +222,12 @@ Item {
                 NdgToggle { x: parent.width - 86; y: 0; on: pg.setting(modelData.k, 1) === 1; onToggled: pg.pick(modelData.k, on ? 0 : 1) } } }
     }
     NdgCard {
-        id: behC; x: 0; y: 156 + 12 + 174 + 12 + 178 + 12; width: pg.rw; height: 298; title: "Behaviour"; note: "applies live"
+        id: behC; x: 0; y: 156 + 12 + 174 + 12 + 226 + 12; width: pg.rw; height: 250; title: "Behaviour"; note: "applies live"
         help: "Engine start: how the engine comes back after an auto stop. Instant = it is simply running at the right revs; Quick catch = a short flare from the revs you're at (no starter motor); Starter = cranks first, like a real car. Auto off = how long the engine idles standing still before it goes quiet (it restarts when you press the accelerator, release the brake in D, roll, pull a paddle or move the gear selector). Crackle on = how hard you must lift off for the pops: Hard lifts only, Normal, or Any lift (gentle driving). Gear selector: P and N let the engine rev freely, moving into D or R gives a drivetrain clunk and a small rev dip, and R adds a gear whine. The selector decode is our reading of the car's data (not confirmed for N)."
         property var rowsM: [
             { k: "NSOUND_START", t: "Engine start", d: 1, o: [ { v: 0, t: "Instant" }, { v: 1, t: "Quick catch" }, { v: 2, t: "Starter" } ] },
             { k: "NSOUND_IDLE_S", t: "Auto off after", d: 20, o: [ { v: 0, t: "Never" }, { v: 5, t: "5 s" }, { v: 10, t: "10 s" }, { v: 20, t: "20 s" }, { v: 30, t: "30 s" }, { v: 60, t: "60 s" } ] },
-            { k: "NSOUND_LIFT", t: "Crackle on", d: 1, o: [ { v: 0, t: "Hard lifts" }, { v: 1, t: "Normal" }, { v: 2, t: "Any lift" } ] },
-            { k: "NSOUND_POPVOL", t: "Crackle volume", d: 40, o: [ { v: 10, t: "10 %" }, { v: 20, t: "20 %" }, { v: 40, t: "40 %" }, { v: 60, t: "60 %" }, { v: 80, t: "80 %" }, { v: 100, t: "100 %" } ] } ]
+            { k: "NSOUND_LIFT", t: "Crackle on", d: 1, o: [ { v: 0, t: "Hard lifts" }, { v: 1, t: "Normal" }, { v: 2, t: "Any lift" } ] } ]
         Column { x: 0; y: 0; width: parent.width; spacing: 8
             Repeater { model: behC.rowsM
                 Item { width: parent.width; height: 40; property var row: modelData
@@ -230,6 +244,27 @@ Item {
                     Text { width: parent.width; elide: Text.ElideRight; color: "#8A8F96"; font.family: "HKMC_FONT_R"; font.pixelSize: 14
                            text: "P / N = free revs · a clunk into D / R · reverse whine (decode: our reading, N unconfirmed)" } }
                 NdgToggle { x: parent.width - 86; y: 4; on: pg.setting("NSOUND_PRND", 1) === 1; onToggled: pg.pick("NSOUND_PRND", on ? 0 : 1) } }
+        }
+    }
+    NdgCard {
+        id: louC; x: 0; y: behC.y + behC.height + 12; width: pg.rw; height: 250; title: "Loudness and cruising"; note: "applies live"
+        help: "Punch: car door speakers barely play the deep rumble that made up most of the engine's level, so 100 % sounded quiet next to music. Punch trims what the speakers cannot play, lifts the firing note and drives the output into a soft saturator from 30 % volume up: much louder at the same peak, with a rougher edge. Off = the old sound. Quieter when steady: after you hold a steady speed for this long the engine sinks by the chosen amount over about 3 s, and comes back over about 1.5 s as soon as you speed up, slow down or move the pedal. Steady = the speed stayed within the chosen band (± % of the average over that time; at least 1 km/h) and the pedal barely moved. Never below 10 km/h."
+        property var rowsM: [
+            { k: "NSOUND_PUNCH", t: "Punch", d: 2, o: [ { v: 0, t: "Off" }, { v: 1, t: "Light" }, { v: 2, t: "Medium" }, { v: 3, t: "Strong" }, { v: 4, t: "Max" } ] },
+            { k: "NSOUND_CRUISE_S", t: "Quieter after", d: 0, o: [ { v: 0, t: "Never" }, { v: 5, t: "5 s" }, { v: 10, t: "10 s" }, { v: 15, t: "15 s" }, { v: 30, t: "30 s" } ] },
+            { k: "NSOUND_CRUISE_PCT", t: "… by", d: 40, o: [ { v: 20, t: "20 %" }, { v: 40, t: "40 %" }, { v: 60, t: "60 %" }, { v: 80, t: "80 %" } ] },
+            { k: "NSOUND_CRUISE_TOL", t: "Steady within", d: 5, o: [ { v: 3, t: "± 3 %" }, { v: 5, t: "± 5 %" }, { v: 8, t: "± 8 %" }, { v: 12, t: "± 12 %" } ] } ]
+        Column { x: 0; y: 0; width: parent.width; spacing: 8
+            Repeater { model: louC.rowsM
+                Item { width: parent.width; height: 40; property var row: modelData
+                    opacity: (row.k === "NSOUND_CRUISE_PCT" || row.k === "NSOUND_CRUISE_TOL") && pg.setting("NSOUND_CRUISE_S", 0) === 0 ? 0.4 : 1
+                    Text { y: 8; color: "#E6E8EA"; font.family: "HKMC_FONT_R"; font.pixelSize: 20; text: row.t }
+                    Row { x: 170; y: 0; spacing: 6
+                        Repeater { model: row.o
+                            Rectangle { property bool sel: pg.setting(row.k, row.d) === modelData.v
+                                width: Math.max(70, lchT.implicitWidth + 22); height: 40; radius: 10; color: sel ? "#2E7D3E" : "#2B2D33"; border.color: sel ? "#4CAF62" : "#43464D"
+                                Text { id: lchT; anchors.centerIn: parent; color: "#F4F5F6"; font.family: "HKMC_FONT_R"; font.pixelSize: 18; text: modelData.t }
+                                MouseArea { anchors.fill: parent; onClicked: pg.pick(row.k, modelData.v) } } } } } }
         }
     }
     }

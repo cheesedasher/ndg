@@ -1,12 +1,14 @@
 // Wi-Fi / SSH (read-only). Data from ndg_runner.sh JSON: wlan0 IPv4/SSID/BSSID, dropbear status and the last cached
 // scan (iw scan dump; the runner never triggers a scan). Log = Wi-Fi/SSH lines of this plug's session.log (or the tap log).
-// Tabs like Fidel10's WifiPage: Status / Networks / SSH / Log. No actions here (Wi-Fi is brought up by payload.sh).
+// Tabs like Fidel10's WifiPage: Status / Networks / SSH / Log, plus Switch: hand wlan0 between the home client and the
+// projection hotspot without a reboot, and the experimental second link (modules/ssh/_wifi_mode.sh / _wifi_dual.sh,
+// adapted from Oldcustard's Wi-Fi switch). The page belongs to the ssh module, a developer tool.
 import QtQuick 2.3
 
-Item {
+NdgActionPage {
     id: pg
-    property var hub: null
     property int tab: 0
+    property string modeTxt: ""
     property var logLines: []
     property int logSrc: 0            // 0 = Wi-Fi / SSH (filtered session.log + AA hotspot), 1 = taps (runner.log)
     function f(k, dflt) { return (hub && hub.d && hub.d[k] !== undefined && hub.d[k] !== "") ? String(hub.d[k]) : dflt }
@@ -37,11 +39,13 @@ Item {
         try { x.open("GET", "file://" + src, true); x.send() } catch (e) { logLines = ["read failed: " + e] }
     }
     Timer { interval: 3000; running: pg.tab === 3; repeat: true; triggeredOnStart: true; onTriggered: pg.readLog() }
+    Timer { interval: 3000; running: pg.visible && pg.tab === 4; repeat: true; triggeredOnStart: true
+            onTriggered: pg.readTo("/tmp/.ndg_wifi_mode.txt", function(t) { pg.modeTxt = t }) }
 
     Text { x: 0; y: 0; text: "Wi-Fi"; color: "#F4F5F6"; font.family: "HKMC_FONT_B"; font.pixelSize: 34 }
     Text { x: 0; y: 42; color: "#A3A8AE"; font.family: "HKMC_FONT_R"; font.pixelSize: 17
            text: (pg.f("WIP", "") !== "" ? "wlan0 up · client" : "wlan0 not associated") + "  ·  SSH " + (pg.f("SSH", "0") === "1" ? "on" : "off") }
-    NdgTabRow { x: 520; y: 4; tabs: ["Status", "Networks", "SSH", "Log"]; current: pg.tab; onPicked: pg.tab = i }
+    NdgTabRow { x: 520; y: 4; tabs: ["Status", "Networks", "SSH", "Log", "Switch"]; current: pg.tab; pillW: 130; onPicked: pg.tab = i }
 
     // ---- Status ----
     Item { visible: pg.tab === 0; x: 0; y: 72; width: pg.width; height: pg.height - 72
@@ -91,7 +95,7 @@ Item {
         }
         NdgCard { x: 752; y: 0; width: pg.width - 752; height: 300; title: "Note"
             Text { x: 0; y: 0; width: parent.width; wrapMode: Text.WordWrap; color: "#A3A8AE"; font.family: "HKMC_FONT_R"; font.pixelSize: 18
-                   text: "SSH and Wi-Fi are started by payload.sh when the stick is plugged in, and keep running when the stick is pulled; a reboot ends them. This page is read-only (the toggle shows state)." } }
+                   text: "SSH and Wi-Fi are started at plug (SSH_AUTO=1), or from the Switch tab, and keep running when the stick is pulled; a reboot ends them. The toggle here shows state." } }
     }
     // ---- Log ----
     NdgCard { visible: pg.tab === 3; x: 0; y: 72; width: pg.width; height: pg.height - 100
@@ -108,6 +112,34 @@ Item {
         Rectangle { visible: !logView.atYEnd; anchors.right: parent.right; y: parent.height - 76; width: 120; height: 36; radius: 18; color: "#2B2D33"; border.color: "#43464D"
             Text { anchors.centerIn: parent; color: "#E6E8EA"; font.family: "HKMC_FONT_R"; font.pixelSize: 16; text: "↓ newest" }
             MouseArea { anchors.fill: parent; onClicked: logView.positionViewAtEnd() } }
+    }
+    // ---- Switch (developer tools) ----
+    Item { visible: pg.tab === 4; x: 0; y: 72; width: pg.width; height: pg.height - 100
+        property var acts: [ { t: "Home Wi-Fi + SSH", d: "ends wireless Android Auto / CarPlay", f: "ssh.wifi-home" },
+                             { t: "Android Auto hotspot", d: "home client off, wireless AA starts", f: "ssh.wifi-aa" },
+                             { t: "Second link", d: "wlan1 home client next to the hotspot", f: "ssh.wifi-dual" },
+                             { t: "Refresh", d: "read-only status below", f: "ssh.wifi-status" } ]
+        id: sw
+        Row { x: 0; y: 0; spacing: 12
+            Repeater { model: sw.acts
+                Rectangle {
+                    id: b; width: (sw.width - 14 - 36) / 4; height: 110; radius: 14
+                    property string st: pg.runOf(modelData.f)
+                    color: bMa.pressed ? "#3A3D44" : "#23252B"; border.color: st === "running" ? "#D9A441" : (st === "rc=0" ? "#3E8E55" : "#4A4230")
+                    opacity: pg.has(modelData.f) ? 1 : 0.4
+                    Text { x: 14; y: 10; width: parent.width - 28; elide: Text.ElideRight; color: "#F4F5F6"; font.family: "HKMC_FONT_B"; font.pixelSize: 21; text: modelData.t }
+                    Text { x: 14; y: 42; width: parent.width - 28; elide: Text.ElideRight; color: "#A3A8AE"; font.family: "HKMC_FONT_R"; font.pixelSize: 15; text: modelData.d }
+                    Text { x: 14; y: 76; width: parent.width - 28; elide: Text.ElideRight; color: b.st !== "" ? pg.stColor(b.st) : "#6B7077"; font.family: "HKMC_FONT_R"; font.pixelSize: 15
+                           text: b.st !== "" ? pg.stText(b.st) : "tap to run" }
+                    MouseArea { id: bMa; anchors.fill: parent; onClicked: pg.tap(modelData.f) }
+                } } }
+        NdgCard { x: 0; y: 122; width: sw.width - 14; height: 250; title: "Who has the Wi-Fi"; note: "updates after each switch · Refresh to read it now"
+            Text { x: 0; y: 0; width: parent.width; height: parent.height - 8; clip: true; color: "#D5D8DC"; font.family: "HKMC_FONT_R"; font.pixelSize: 17; lineHeight: 1.1
+                   text: pg.modeTxt !== "" ? pg.modeTxt : "No status yet: tap Refresh." } }
+        NdgCard { x: 0; y: 384; width: sw.width - 14; height: 96; title: "Second link with every wireless Android Auto start"; note: "experiment · off by default"
+            Text { x: 0; y: 0; width: parent.width - 110; wrapMode: Text.WordWrap; color: "#8A8F96"; font.family: "HKMC_FONT_R"; font.pixelSize: 15
+                   text: "WIFI_DUAL: keeps SSH over home Wi-Fi while Android Auto runs (wlan1). Its channel changes have dropped Android Auto on a drive. Applies at the next wireless Android Auto start." }
+            NdgToggle { x: parent.width - 86; y: -6; on: pg.setting("WIFI_DUAL", 0) === 1; onToggled: pg.pick("WIFI_DUAL", on ? 0 : 1) } }
     }
     NdgStatusFooter { x: 0; y: pg.height - 22; msg: pg.hub ? pg.hub.status() : "" }
 }

@@ -65,13 +65,19 @@
  *                model and push it via MessageRouter::queueOutgoing (copies the
  *                buffer; the caller frees -- same as sendSensorBatch).
  *
- * DATA: passive. SoC from session D-Bus
- *   com.lge.hkmc.avn.appfunc.appphev /PhevInterface get_bat_state  (dbus-send).
- *   current_energy_wh = SoC% * capacity. NO CAN, no MICOM, nothing written to disk.
+ * DATA: passive, nothing written to disk, no CAN or MICOM access of its own.
+ *   SoC: the cluster display SoC that ndg_canrx publishes in /tmp/.ndg_can.json (fresh file, value <= 30 s old,
+ *   floored like the cluster); else session D-Bus com.lge.hkmc.avn.appfunc.appphev /PhevInterface get_bat_state
+ *   (dbus-send), plausible values only (junk doubles from 3D-High cars are rejected). The last valid SoC is used for
+ *   120 s; without one no model is sent. current_energy_wh = SoC% * capacity.
+ *   Car: cars.json (gen_cars.py -> cars_gen.h, built in) picked by EV_AA_CAR, else CARTYPE / PVV in /tmp/.ndg_car.conf
+ *   (payload.sh), else the fallback (the Inster's estimates). Battery size: EV_AA_CAPACITY_WH, else the BMS value via
+ *   CAN (CAPWH), else the variant's; the size picks the variant (its band), which gives mass, motor, road load, regen
+ *   and the charging curve (none = no charge-time tables, Maps shows charge time as unknown).
  *
  * CONTROL (RAM): FIFO /tmp/ev_aa_model.cmd   status | arm | disarm | reload | soc N
  *   CONFIG: /tmp/ev_aa_model.conf (KEY=VALUE; env vars too, for the preload case)
- *     EV_AA_CAPACITY_WH  EV_AA_SOC  EV_AA_ROAD_A  EV_AA_OUTSIDE_TEMP
+ *     EV_AA_CAPACITY_WH (alias AA_EV_CAP_WH)  EV_AA_CAR  EV_AA_CURVE  EV_AA_SOC  EV_AA_ROAD_A  EV_AA_OUTSIDE_TEMP
  *     EV_AA_DBUS_ADDR    EV_AA_DBUS_SEND  EV_AA_AUTOARM(1)  EV_AA_FUEL_FIX(1)
  *     EV_AA_CONNECTORS (default "2,5" = MENNEKES/Type2 + COMBO_2/CCS2, only
  *     used if the head unit advertises none; "0" disables)
@@ -86,6 +92,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <link.h>
 #include <poll.h>
 #include <pthread.h>
@@ -167,24 +174,28 @@ static void lg(const char *fmt, ...)
 
 /* ---------------------------------------------------------------- tunables */
 static int    g_cap_set = 0;          /* 1 = EV_AA_CAPACITY_WH given explicitly (wins over the car's BMS value) */
-static int    g_curve_mode = -1;      /* EV_AA_CURVE: -1 auto (charging curve only on an Inster), 0 never, 1 always */
-static int g_capacity_wh = 49000; /* energy per 100 DISPLAYED SoC % (level = displayed SoC x this). (thermal): was 46000
-                                         (EVKX "0->100 % energy in"); measured on-car pack V x A per displayed % = ~500 Wh (55->49 %:
-                                         2.996 kWh, 62->57.5 %: 2.274 kWh, edge to edge) and the BMS's own CR_Bms_EvEnergyCapa
-                                         (can0 0x56D) = 48999 Wh -> 49000. With 46000 Maps under-stated the energy on board by ~6 %. */
+static int    g_curve_mode = -1;      /* EV_AA_CURVE: -1 auto (the variant's cars.json curve if it has one), 0 never, 1 always
+                                         (a variant without a curve then gets the Inster Long Range curve, scaled) */
+static int    g_capacity_wh = 0;      /* EV_AA_CAPACITY_WH; 0 = the car's BMS value via CAN, else the variant's cars.json size.
+                                         Energy per 100 DISPLAYED SoC % (level = displayed SoC x this): on the Inster the pack
+                                         V x A per displayed % = ~500 Wh and the BMS's own CR_Bms_EvEnergyCapa (can0 0x56D) =
+                                         48999 Wh -> 49000 (cars.json). */
 static int    g_soc_override = -1;
-static double g_road_a = 196.0, g_road_b = 0.0, g_road_c = 0.493;
+static double g_road_a = 0.0; static int g_road_a_set = 0;     /* EV_AA_ROAD_A wins over the variant's road_a */
 static float  g_air_density = 1.225f, g_outside_temp = 15.0f;
 static int    g_autoarm = 1, g_fuel_fix = 1;
 static int    g_conn[8], g_nconn = 2;
 static char   g_dbus_addr[256], g_dbus_send[128] = "dbus-send";
+static char   g_car[32];              /* EV_AA_CAR: a cars.json variant id or car ("inster", "ev6"), or "fallback" */
 
 static void set_kv(const char *k, const char *v)
 {
-    if      (!strcmp(k, "EV_AA_CAPACITY_WH"))  { int x = atoi(v); if (x > 1000) { g_capacity_wh = x; g_cap_set = 1; } }
+    /* AA_EV_CAP_WH (the hub setting's name) is accepted as an alias: Oldcustard's settings use it under that name */
+    if      (!strcmp(k, "EV_AA_CAPACITY_WH") || !strcmp(k, "AA_EV_CAP_WH")) { int x = atoi(v); if (x > 1000) { g_capacity_wh = x; g_cap_set = 1; } }
     else if (!strcmp(k, "EV_AA_CURVE"))        { g_curve_mode = !strcmp(v, "1") ? 1 : (!strcmp(v, "0") ? 0 : -1); }
     else if (!strcmp(k, "EV_AA_SOC"))          { int x = atoi(v); g_soc_override = (*v && x >= 0 && x <= 100) ? x : -1; }
-    else if (!strcmp(k, "EV_AA_ROAD_A"))       g_road_a = atof(v);
+    else if (!strcmp(k, "EV_AA_ROAD_A"))       { double x = strtod(v, NULL); if (*v && x == x && x >= 0 && x < 2000) { g_road_a = x; g_road_a_set = 1; } }
+    else if (!strcmp(k, "EV_AA_CAR"))          snprintf(g_car, sizeof g_car, "%s", v);
     else if (!strcmp(k, "EV_AA_OUTSIDE_TEMP")) g_outside_temp = (float)atof(v);
     else if (!strcmp(k, "EV_AA_AUTOARM"))      g_autoarm = atoi(v);
     else if (!strcmp(k, "EV_AA_FUEL_FIX"))     g_fuel_fix = atoi(v);
@@ -203,8 +214,9 @@ static void set_kv(const char *k, const char *v)
 static void load_config(void)
 {
     static const char *keys[] = { "EV_AA_CAPACITY_WH","EV_AA_CURVE","EV_AA_SOC","EV_AA_ROAD_A","EV_AA_OUTSIDE_TEMP",
-        "EV_AA_AUTOARM","EV_AA_FUEL_FIX","EV_AA_DBUS_ADDR","EV_AA_DBUS_SEND","EV_AA_CONNECTORS" };
+        "EV_AA_AUTOARM","EV_AA_FUEL_FIX","EV_AA_DBUS_ADDR","EV_AA_DBUS_SEND","EV_AA_CONNECTORS","EV_AA_CAR" };
     g_conn[0] = 2; g_conn[1] = 5; g_nconn = 2;     /* MENNEKES (Type 2) + COMBO_2 (CCS2) */
+    g_capacity_wh = 0; g_cap_set = 0;              /* reload: a removed EV_AA_CAPACITY_WH line means auto again */
     for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) { const char *e = getenv(keys[i]); if (e) set_kv(keys[i], e); }
     if (!g_dbus_addr[0]) { const char *e = getenv("DBUS_SESSION_BUS_ADDRESS"); if (e) snprintf(g_dbus_addr, sizeof g_dbus_addr, "%s", e); }
     FILE *f = fopen("/tmp/ev_aa_model.conf", "r");
@@ -221,9 +233,9 @@ static void load_config(void)
     }
     char cl[64] = "none"; size_t o = 0;
     for (int i = 0; i < g_nconn && o + 6 < sizeof cl; i++) o += snprintf(cl + o, sizeof cl - o, "%s%d", i ? "," : "", g_conn[i]);
-    lg("config: capacity=%d Wh soc_override=%d road_a=%.1f N temp=%.1f C autoarm=%d fuel_fix=%d connectors_if_empty={%s} dbus_send=%s dbus_addr=%s",
-       g_capacity_wh, g_soc_override, g_road_a, g_outside_temp, g_autoarm, g_fuel_fix, cl,
-       g_dbus_send, g_dbus_addr[0] ? g_dbus_addr : "(inherited/none)");
+    lg("config: capacity=%d Wh (0 = BMS / car data) car=%s soc_override=%d road_a=%.1f N (%s) temp=%.1f C autoarm=%d fuel_fix=%d connectors_if_empty={%s} dbus_send=%s dbus_addr=%s",
+       g_capacity_wh, g_car[0] ? g_car : "(match)", g_soc_override, g_road_a, g_road_a_set ? "set" : "car data", g_outside_temp,
+       g_autoarm, g_fuel_fix, cl, g_dbus_send, g_dbus_addr[0] ? g_dbus_addr : "(inherited/none)");
 }
 
 /* ================================================================ protobuf */
@@ -255,80 +267,77 @@ static void emit_fquantity(buf_t *p, int field, float value){ buf_t q; buf_init(
  *   8 ChargingCurves { 1 repeated ChargingCurveAtPower { 1 input_power_watts, 2 repeated { 1 energy_to_full_wh, 2 time_to_full_secs } } }
  * fix ("Unknown charge time" in Maps on-car): the old frame (ported from the E-GMP mod) sent the Ioniq 5 DC curve as
  * field 4 - that is MAX REGEN POWER, not charging - had NO field 8 (the charge-time tables), and sent a reserve-Wh number
- * as field 1.2, which is MASS (kg). Now: Inster mass, Inster regen limit, Inster charge-time tables for 9 charger powers.
- * Table order = Open-HMG's car-verified one: headroom descending (100 % .. 0.5 %), no (0,0) point.
+ * as field 1.2, which is MASS (kg). Table order = Open-HMG's car-verified one: headroom descending (100 % .. 0.5 %),
+ * no (0,0) point.
+ * Per-car numbers (mass, motor, road load, regen, charging curve) come from cars.json (gen_cars.py -> cars_gen.h):
+ * <phys> = the car's variant for this battery size (or its default, or the fallback = the Inster's estimates),
+ * <cv> = the variant whose charging curve is sent (NULL = none: no field 8 and no 1.10, Maps shows charge time unknown).
  * --------------------------------------------------------------------------------------------------------------- */
-#define INSTER_MASS_KG    1500      /* ~1.4 t kerb (49 kWh) + driver */
-#define INSTER_MOTOR_W    85000     /* 84.5 kW motor (Long Range) */
-#define INSTER_DC_PEAK_W  80000     /* EVKX: 80 kW peak at 56-60 % (49 kWh Long Range, 310 V) */
-#define INSTER_OBC_W      10500     /* 10.5 kW on-board charger (11 kW AC) */
-/* DC charger output (kW) per display-SoC %, 0..100: EVKX "Hyundai INSTER Long Range" charging curve (estimated from
-   manufacturer data; 10-80 % = 30 m 55 s, 0-100 % = 65 min, 46.0 kWh in). EVKX applies ~5 % loss -> battery power =
-   output x 0.95. Pasted by the maintainer. Replaces my earlier hand-made curve. */
-static const unsigned char EVKX_KW[101] = { 15,68,69,70,71,71,71,72,72,72,72,73,73,73,73,73,73,74,74,74,74,74,74,74,74,75,75,75,75,75,75,75,75,76,76,76,76,76,76,76,76,77,77,77,77,77,78,78,78,78,79,79,79,79,79,79,80,80,80,80,80,76,76,76,76,77,68,68,68,68,68,43,42,42,41,40,33,32,32,31,30,25,25,24,24,24,23,23,23,23,22,22,22,21,21,19,17,16,13,11,8 };
-#define INSTER_REF_WH 49000         /* the pack the EVKX curve / peak belong to (Long Range); other capacities are scaled */
-static float car_accept_w(float soc, int capacity_wh){
-    int i = (int)soc; if (i < 0) i = 0; if (i > 100) i = 100;
-    float f = soc - (float)i, a = EVKX_KW[i], b = EVKX_KW[i < 100 ? i + 1 : 100];
-    return (a + f * (b - a)) * 1000.0f * (float)capacity_wh / (float)INSTER_REF_WH; }   /* curve is for the Long Range; other packs scaled (estimate) */
-/* battery-side power from a charger of <input_w> at <soc>: DC = min(input, car curve) x 0.95 (EVKX loss); AC =
-   min(input, OBC) x 0.90, limited by the DC curve near full */
-static float charge_w(int input_w, float soc, int capacity_wh){
-    float car = car_accept_w(soc, capacity_wh);
-    if (input_w > 22000) { float p = (float)input_w < car ? (float)input_w : car; return p * 0.95f; }
-    float p = (input_w < INSTER_OBC_W ? input_w : INSTER_OBC_W) * 0.90f;
-    if (p > car * 0.95f) p = car * 0.95f;
+#include "cars_gen.h"
+/* DC charger output the car accepts at <soc> (W), the curve scaled from its pack (curve_ref_wh) to <capacity_wh> */
+static float car_accept_w(const struct car_variant *cv, float soc, int capacity_wh){
+    int i = (int)soc; float a, b, f;
+    if (i < 0) { a = cv->curve_kw[0]; b = cv->curve_kw[1]; f = soc; }
+    else if (i <= 100) { a = cv->curve_kw[i]; b = cv->curve_kw[i < 100 ? i + 1 : 100]; f = soc - (float)i; }
+    else { a = b = cv->curve_kw[100]; f = soc - 100.0f; }
+    return (a + f * (b - a)) * 1000.0f * (float)capacity_wh / (float)cv->curve_ref_wh; }
+/* battery-side power from a charger of <input_w> at <soc>: DC = min(input, car curve) x dc_eff; AC = min(input, OBC) x
+   ac_eff, limited by the DC curve near full */
+static float charge_w(const struct car_variant *cv, int input_w, float soc, int capacity_wh){
+    float car = car_accept_w(cv, soc, capacity_wh);
+    if (input_w > 22000) { float p = (float)input_w < car ? (float)input_w : car; return p * cv->dc_eff; }
+    float p = (input_w < cv->obc_w ? input_w : cv->obc_w) * cv->ac_eff;
+    if (p > car * cv->dc_eff) p = car * cv->dc_eff;
     return p; }
 static const int CHG_INPUT_W[] = { 350000, 150000, 100000, 50000, 25000, 11000, 7400, 3700, 2300 };
 static void emit_iwu(buf_t *p, int field, int mean){ emit_quantity_i(p, field, mean); }
-/* with_curve = 0 (another car): no charging tables (field 8) and no maximum charging rate (1.10). We have the
- * Inster's curve only; Maps then shows the charge time as unknown instead of the Inster's. */
-static void build_frame(unsigned char **out, size_t *outlen, int current_wh, int capacity_wh, float outside_temp, double road_a, int with_curve)
+static void build_frame(unsigned char **out, size_t *outlen, const struct car_variant *phys, const struct car_variant *cv,
+                        int current_wh, int capacity_wh, float outside_temp, double road_a)
 {
     if (current_wh < 1) current_wh = 1;              /* Maps drops the model if 1.3 is 0 */
     buf_t vi; buf_init(&vi);
-    emit_iwu(&vi, 2, INSTER_MASS_KG);
+    emit_iwu(&vi, 2, phys->mass_kg);
     emit_iwu(&vi, 3, current_wh);
     emit_iwu(&vi, 4, capacity_wh);
     buf_i32f(&vi, 6, g_air_density);
     buf_i32f(&vi, 7, outside_temp);
-    buf_vfield(&vi, 9, INSTER_MOTOR_W);
-    if (with_curve) buf_vfield(&vi, 10, (uint64_t)(INSTER_DC_PEAK_W * (long)capacity_wh / INSTER_REF_WH));
+    buf_vfield(&vi, 9, (uint64_t)(long)phys->motor_w);
+    if (cv) buf_vfield(&vi, 10, (uint64_t)((long)cv->dc_peak_w * capacity_wh / cv->curve_ref_wh));
     buf_t road; buf_init(&road);
     emit_fquantity(&road, 1, (float)road_a);
-    emit_fquantity(&road, 2, (float)g_road_b);
-    emit_fquantity(&road, 3, (float)g_road_c);
-    /* 4: regen limit vs stored energy. On-car we saw -43 kW; assume 60 kW, tapering to 10 kW at full */
+    emit_fquantity(&road, 2, (float)phys->road_b);
+    emit_fquantity(&road, 3, (float)phys->road_c);
+    /* 4: regen limit vs stored energy (Inster: -43 kW seen on the car; 60 kW assumed, tapering to 10 kW at full) */
     buf_t regen; buf_init(&regen);
-    static const int RG[][2] = { {0,60000},{85,60000},{90,45000},{95,25000},{100,10000} };
-    for (int i = 0; i < (int)(sizeof RG / sizeof RG[0]); i++) { buf_t r; buf_init(&r);
-        buf_vfield(&r, 1, (uint64_t)((long)RG[i][0] * capacity_wh / 100)); buf_vfield(&r, 2, (uint64_t)RG[i][1]);
+    for (int i = 0; i < phys->nregen && i < 8; i++) { buf_t r; buf_init(&r);
+        buf_vfield(&r, 1, (uint64_t)((long)phys->regen[i][0] * capacity_wh / 100)); buf_vfield(&r, 2, (uint64_t)(long)phys->regen[i][1]);
         buf_msg(&regen, 1, &r); buf_free(&r); }
-    /* 8.1 charge-time tables: for each charger power, (Wh still to full, seconds to full) at headroom 100..10 % (5 %),
-       9..1 % (1 %), 0.5 %. Time = integral over SoC of (capacity/100 Wh per %) / battery power. */
-    buf_t curves; buf_init(&curves);
-    static float H[29]; int nh = 0;
-    for (int h = 100; h >= 10; h -= 5) H[nh++] = (float)h;
-    for (int h = 9; h >= 1; h--) H[nh++] = (float)h;
-    H[nh++] = 0.5f;
-    for (size_t c = 0; with_curve && c < sizeof CHG_INPUT_W / sizeof CHG_INPUT_W[0]; c++) {
-        int in_w = CHG_INPUT_W[c];
-        /* time_to_full(h) = sum over soc in [100-h, 100] in 0.1 % steps */
-        buf_t row; buf_init(&row); buf_vfield(&row, 1, (uint64_t)in_w);
-        for (int k = 0; k < nh; k++) {
-            float h = H[k], secs = 0.0f, wh_per_pct = capacity_wh / 100.0f, in_per_pct = wh_per_pct;   /* capacity = energy per 100 displayed % (~500 Wh/% measured) */
-            for (float soc = 100.0f - h; soc < 100.0f; soc += 0.1f) { float p = charge_w(in_w, soc + 0.05f, capacity_wh); if (p < 100.0f) p = 100.0f; secs += in_per_pct * 0.1f / p * 3600.0f; }
-            buf_t pt; buf_init(&pt);
-            buf_vfield(&pt, 1, (uint64_t)(long)(h * wh_per_pct + 0.5f)); buf_vfield(&pt, 2, (uint64_t)(long)(secs + 0.5f));
-            buf_msg(&row, 2, &pt); buf_free(&pt);
-        }
-        buf_msg(&curves, 1, &row); buf_free(&row);
-    }
     buf_t vem; buf_init(&vem);
     buf_msg(&vem, 1, &vi); buf_msg(&vem, 2, &road); buf_msg(&vem, 4, &regen);
-    /* field 8 = ChargingCurves; its field 1 entries are already the repeated ChargingCurveAtPower in <curves> */
-    if (with_curve) buf_msg(&vem, 8, &curves);
-    buf_free(&vi); buf_free(&road); buf_free(&regen); buf_free(&curves);
+    if (cv) {
+        /* 8.1 charge-time tables: for each charger power, (Wh still to full, seconds to full) at headroom 100..10 % (5 %),
+           9..1 % (1 %), 0.5 %. Time = integral over SoC of (capacity/100 Wh per %) / battery power. */
+        buf_t curves; buf_init(&curves);
+        static float H[29]; int nh = 0;
+        for (int h = 100; h >= 10; h -= 5) H[nh++] = (float)h;
+        for (int h = 9; h >= 1; h--) H[nh++] = (float)h;
+        H[nh++] = 0.5f;
+        for (size_t c = 0; c < sizeof CHG_INPUT_W / sizeof CHG_INPUT_W[0]; c++) {
+            int in_w = CHG_INPUT_W[c];
+            buf_t row; buf_init(&row); buf_vfield(&row, 1, (uint64_t)in_w);
+            for (int k = 0; k < nh; k++) {
+                float h = H[k], secs = 0.0f, wh_per_pct = capacity_wh / 100.0f;   /* capacity = energy per 100 displayed % */
+                for (float soc = 100.0f - h; soc < 100.0f; soc += 0.1f) { float p = charge_w(cv, in_w, soc + 0.05f, capacity_wh); if (p < 100.0f) p = 100.0f; secs += wh_per_pct * 0.1f / p * 3600.0f; }
+                buf_t pt; buf_init(&pt);
+                buf_vfield(&pt, 1, (uint64_t)(long)(h * wh_per_pct + 0.5f)); buf_vfield(&pt, 2, (uint64_t)(long)(secs + 0.5f));
+                buf_msg(&row, 2, &pt); buf_free(&pt);
+            }
+            buf_msg(&curves, 1, &row); buf_free(&row);
+        }
+        /* field 8 = ChargingCurves; its field 1 entries are already the repeated ChargingCurveAtPower in <curves> */
+        buf_msg(&vem, 8, &curves); buf_free(&curves);
+    }
+    buf_free(&vi); buf_free(&road); buf_free(&regen);
     buf_t frame; buf_init(&frame);
     buf_u8(&frame, 0x80); buf_u8(&frame, 0x03);
     buf_msg(&frame, SENSOR_VEHICLE_ENERGY_MODEL, &vem);
@@ -336,41 +345,49 @@ static void build_frame(unsigned char **out, size_t *outlen, int current_wh, int
     *out = frame.b; *outlen = frame.len;
 }
 
-/* ============================================== SoC via session D-Bus (passive) */
-static int g_last_soc = -1;
-/* b: CAN first. ndg_canrx (receive-only) publishes the cluster display SoC (2D 0x55D, 0.5 %) in
- * /tmp/.ndg_can.json as "SOC":x,"SOC_OK":1. On-car the D-Bus probe failed: the interface is
- * com.lge.hkmc.avn.appfunc.appphev.phevinterface, not ...appphev (fixed below too). */
+/* ============================================== SoC: CAN first, session D-Bus as the fallback (passive) */
+static int g_last_soc = -1;   /* SoC of the last model sent */
+/* ndg_canrx (receive-only) publishes the cluster display SoC in /tmp/.ndg_can.json as "SOC":x,"SOC_OK":1,"SOC_AGE":ms.
+ * The file must be fresh (written in the last 30 s: ndg_canrx is running) and the value at most 30 s old. */
+static char *read_can_json(char *buf)          /* buf: 16 KiB; NULL = missing or stale */
+{
+    struct stat st; if (stat("/tmp/.ndg_can.json", &st) != 0) return NULL;
+    time_t now = time(NULL); if (now - st.st_mtime > 30 || st.st_mtime - now > 30) return NULL;
+    FILE *f = fopen("/tmp/.ndg_can.json", "r"); if (!f) return NULL;
+    size_t n = fread(buf, 1, 16383, f); fclose(f); buf[n] = 0; return buf;
+}
+static int json_num(const char *buf, const char *key, double *out)   /* "KEY":<finite number> */
+{
+    char k[40]; snprintf(k, sizeof k, "\"%s\":", key);
+    const char *q = strstr(buf, k); if (!q) return 0;
+    q += strlen(k); char *e; double v = strtod(q, &e);
+    if (e == q || !(v == v) || v > DBL_MAX || v < -DBL_MAX) return 0;
+    *out = v; return 1;
+}
 static int read_soc_can(void)
 {
-    FILE *f = fopen("/tmp/.ndg_can.json", "r"); if (!f) return -1;
-    static char buf[16384]; size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f); buf[n] = 0;
-    if (!strstr(buf, "\"SOC_OK\":1")) return -1;
-    char *q = strstr(buf, "\"SOC\":"); if (!q) return -1;
-    double v = atof(q + 6); if (v < 0 || v > 100) return -1;
-    return (int)(v + 0.5);
+    static char buf[16384]; double v, age;
+    if (!read_can_json(buf) || !strstr(buf, "\"SOC_OK\":1") || !json_num(buf, "SOC", &v) || v < 0 || v > 100) return -1;
+    if (json_num(buf, "SOC_AGE", &age) && (age < 0 || age > 30000)) return -1;
+    return (int)v;      /* Oldcustard cdae7fe: floor - the CAN value has 0.5 % resolution and the car's cluster truncates (79.5 % -> 79 %) */
 }
-/* : the pack size from the car's own BMS (2D 0x56D CR_Bms_EvEnergyCapa, Wh) when ndg_canrx has it. Used unless
+/* the pack size from the car's own BMS (2D 0x56D CR_Bms_EvEnergyCapa, Wh) when ndg_canrx has it. Used unless
  * EV_AA_CAPACITY_WH was set explicitly. Plausible range only (10..150 kWh). */
 static int read_cap_can(void)
 {
-    FILE *f = fopen("/tmp/.ndg_can.json", "r"); if (!f) return -1;
-    static char buf[16384]; size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f); buf[n] = 0;
-    if (!strstr(buf, "\"CAPWH_OK\":1")) return -1;
-    char *q = strstr(buf, "\"CAPWH\":"); if (!q) return -1;
-    double v = atof(q + 8); return (v >= 10000 && v <= 150000) ? (int)(v + 0.5) : -1;
+    static char buf[16384]; double v;
+    if (!read_can_json(buf) || !strstr(buf, "\"CAPWH_OK\":1") || !json_num(buf, "CAPWH", &v) || v < 10000 || v > 150000) return -1;
+    return (int)(v + 0.5);
 }
-/* is this an Inster? (payload.sh writes CARTYPE=AX to /tmp/.ndg_car.conf) */
-static int car_is_inster(void)
+/* SoC from session D-Bus com.lge.hkmc.avn.appfunc.appphev /PhevInterface get_bat_state (dbus-send --print-reply).
+ * Only a plausible value counts: an integer 0..100, or a normal double 0.5..100. Junk is rejected: on 3D-High cars the
+ * reply can be a non-double bit pattern printed as a double - Oldcustard e4269f0 ("double 5.16389e-314", IONIQ 6) and
+ * ultragain's issue (~4.24e-314, Kia EV6) - which the old parser read as 5 % / 4 %. <rej> gets the rejected text.
+ * Returns the SoC, or -1. */
+static double fabs_(double x) { return x < 0 ? -x : x; }
+static int read_soc_dbus(char *rej, size_t rejsz)
 {
-    FILE *f = fopen("/tmp/.ndg_car.conf", "r"); if (!f) return 0;
-    char l[128]; int ax = 0; while (fgets(l, sizeof l, f)) if (!strncmp(l, "CARTYPE=AX", 10) && (l[10] == '\n' || l[10] == 0)) ax = 1;
-    fclose(f); return ax;
-}
-static int read_soc_percent(void)
-{
-    if (g_soc_override >= 0) return g_soc_override;
-    int cs = read_soc_can(); if (cs >= 0) return cs;
+    static const char *types[] = { "double", "uint32", "int32", "uint16", "int16", "byte" };
     char cmd[640];
     if (g_dbus_addr[0] && !strchr(g_dbus_addr, '\''))
         snprintf(cmd, sizeof cmd, "DBUS_SESSION_BUS_ADDRESS='%s' %s --session --print-reply --reply-timeout=2000 "
@@ -380,18 +397,34 @@ static int read_soc_percent(void)
         snprintf(cmd, sizeof cmd, "%s --session --print-reply --reply-timeout=2000 "
                  "--dest=com.lge.hkmc.avn.appfunc.appphev /PhevInterface com.lge.hkmc.avn.appfunc.appphev.phevinterface.get_bat_state 2>/dev/null",
                  g_dbus_send);
+    rej[0] = 0;
     FILE *p = popen(cmd, "r");
     if (!p) return -1;
-    char line[512]; int soc = -1;
+    char line[512]; int soc = -1, rejected = 0;
     while (fgets(line, sizeof line, p)) {
-        char *kw;
-        if ((kw = strstr(line, "int32")) || (kw = strstr(line, "uint32")) || (kw = strstr(line, "int16")) ||
-            (kw = strstr(line, "byte"))  || (kw = strstr(line, "double")) || (kw = strstr(line, "variant"))) {
-            char *q = kw; while (*q && (*q < '0' || *q > '9') && *q != '-') q++;
-            if (*q && soc < 0) { int v = atoi(q); if (v >= 0 && v <= 100) soc = v; }
+        char *q = NULL; int isdbl = 0;
+        for (unsigned t = 0; t < sizeof types / sizeof types[0] && !q; t++) {
+            char *kw = strstr(line, types[t]);              /* a whole type word ("uint32" also holds "int32") */
+            if (kw && (kw == line || !isalnum((unsigned char)kw[-1]))) { q = kw + strlen(types[t]); isdbl = t == 0; }
         }
+        if (!q) continue;
+        const char *ln = line;
+        while (*q == ' ' || *q == '\t') q++;
+        if (!*q || *q == '\n') continue;
+        char *e; errno = 0; double v = strtod(q, &e); int ok = 0;
+        if (e != q) {
+            while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++;
+            if (!*e && errno != ERANGE && v == v && v <= DBL_MAX && v >= -DBL_MAX) {
+                if (isdbl) ok = (v == 0 || fabs_(v) >= DBL_MIN) && v >= 0.5 && v <= 100;
+                else       ok = v >= 0 && v <= 100 && v == (double)(long)v;
+            }
+        }
+        if (ok) { int s = (int)(v + 0.5); if (s >= 0 && soc < 0) soc = s; }
+        else if (!rejected) {
+            snprintf(rej, rejsz, "%.79s", ln); rej[strcspn(rej, "\r\n")] = 0; rejected = 1; }
     }
     pclose(p);
+    if (soc >= 0) rej[0] = 0;
     return soc;
 }
 
@@ -667,6 +700,51 @@ static void status(void)
        ss ? *(unsigned char *)((char *)ss + SS_CHANNEL_OFF) : -1, g_req23, g_sent, g_last_soc);
 }
 
+/* ---- which car (cars.json): EV_AA_CAR, else CARTYPE / PVV from /tmp/.ndg_car.conf (payload.sh), else the fallback.
+ * Returns the car's first variant (or a fixed variant: *fixed = 1), and the reason in <why>. */
+static const struct car_variant *pick_car(char *why, size_t wsz, int *fixed)
+{
+    *fixed = 0; why[0] = 0;
+    if (g_car[0]) {
+        if (!strcmp(g_car, "fallback")) { *fixed = 1; snprintf(why, wsz, "EV_AA_CAR=%s", g_car); return &CAR_FALLBACK; }
+        for (int i = 0; i < NCARS; i++) if (!strcmp(CARS[i].id, g_car)) { *fixed = 1; snprintf(why, wsz, "EV_AA_CAR=%s", g_car); return &CARS[i]; }
+        for (int i = 0; i < NCARS; i++) if (!strcmp(CARS[i].car, g_car)) { snprintf(why, wsz, "EV_AA_CAR=%s", g_car); return &CARS[i]; }
+        snprintf(why, wsz, "EV_AA_CAR=%s is not in cars.json -> ", g_car);
+    }
+    char ct[16] = "", pvv[16] = "", l[128];
+    FILE *f = fopen("/tmp/.ndg_car.conf", "r");
+    if (f) {
+        while (fgets(l, sizeof l, f)) {
+            l[strcspn(l, "\r\n")] = 0;
+            if (!strncmp(l, "CARTYPE=", 8)) snprintf(ct, sizeof ct, "%.15s", l + 8);
+            else if (!strncmp(l, "PVV=", 4)) { snprintf(pvv, sizeof pvv, "%.15s", l + 4); for (char *p = pvv; *p; p++) *p = (char)tolower((unsigned char)*p); }
+        }
+        fclose(f);
+    }
+    size_t o = strlen(why);
+    if (ct[0]) for (int i = 0; i < NCARS; i++) for (int k = 0; k < 4; k++)
+        if (CARS[i].cartype[k] && !strcmp(CARS[i].cartype[k], ct)) { snprintf(why + o, wsz - o, "CARTYPE=%s", ct); return &CARS[i]; }
+    if (pvv[0]) for (int i = 0; i < NCARS; i++) for (int k = 0; k < 4; k++)
+        if (CARS[i].pvv[k] && !strcmp(CARS[i].pvv[k], pvv)) { snprintf(why + o, wsz - o, "PVV=%s", pvv); return &CARS[i]; }
+    snprintf(why + o, wsz - o, "no cars.json entry for CARTYPE=%s PVV=%s", ct[0] ? ct : "?", pvv[0] ? pvv : "?");
+    return &CAR_FALLBACK;
+}
+/* the variant of <car> for a battery of <wh> (its band), or with wh <= 0 the car's default; NULL = none fits */
+static const struct car_variant *pick_variant(const struct car_variant *car, int wh)
+{
+    if (car == &CAR_FALLBACK) return car;
+    for (const struct car_variant *v = car; v < CARS + NCARS && !strcmp(v->car, car->car); v++)
+        if (wh <= 0 ? v->is_default : (v->band_lo <= wh && wh <= v->band_hi)) return v;
+    return NULL;
+}
+
+/* ---- SoC state: the last valid SoC, where it came from and when. A SoC that has no current source any more is used
+ * for 120 s, then no model is sent until a valid one arrives (Maps keeps its own last value meanwhile). */
+static int g_soc = -1;                 /* last valid SoC % */
+static const char *g_soc_src = "none"; /* "CAN" / "D-Bus" / "EV_AA_SOC"; "none" = never had one */
+static time_t g_soc_t;
+
+
 static void send_tick(void)
 {
     if (!g_armed || !p_qout) return;
@@ -680,26 +758,90 @@ static void send_tick(void)
     if (!router) return;
     if (!g_session_logged_open) { g_session_logged_open = 1; lg("sensor channel %u OPEN on %p -> sending energy model every 5 s", (unsigned)ch, ss); }
 
-    /* SoC: refresh at most every 30 s (each read forks dbus-send out of AppProjection) */
-    static time_t soc_at; static int soc_cached = -1, soc_known = -1;
-    if (g_soc_override >= 0) soc_cached = g_soc_override;
-    else if (!soc_at || time(NULL) - soc_at >= 30) {
-        soc_at = time(NULL); soc_cached = read_soc_percent();
-        if (soc_cached >= 0) soc_known = soc_cached;
-        else lg("WARN: SoC read via D-Bus failed (%s); using %s", g_dbus_send, soc_known >= 0 ? "last known SoC" : "50 percent placeholder");
+    /* ---- SoC */
+    time_t now = time(NULL);
+    static int stale_logged, zero_logged, wait_logged; static time_t dbus_at; static char rej_last[80];
+    if (g_soc >= 0 && now - g_soc_t > 120) {
+        if (!stale_logged) { stale_logged = 1; lg("SoC %d%% from %s is %lds old with no current source: no longer sent (no model until a fresh one)", g_soc, g_soc_src, (long)(now - g_soc_t)); }
+        g_soc = -1; wait_logged = 0;
     }
-    static int cap_can = -1, curve_on = -1, cap_logged = -2, curve_logged = -1;
-    if (!g_cap_set && (cap_can < 0 || g_sent % 12 == 0)) cap_can = read_cap_can();
-    if (curve_on < 0 || g_sent % 12 == 0) curve_on = g_curve_mode >= 0 ? g_curve_mode : car_is_inster();
-    int soc = soc_cached, cap = (!g_cap_set && cap_can > 0) ? cap_can : g_capacity_wh;
-    if (cap_logged != cap) { lg("capacity %d Wh (%s)", cap, g_cap_set ? "EV_AA_CAPACITY_WH" : (cap_can > 0 ? "car BMS via CAN 0x56D" : "default: the Inster's")); cap_logged = cap; }
-    if (curve_logged != curve_on) { lg("charging curve %s (%s)", curve_on ? "SENT (the Inster's EVKX curve)" : "NOT sent: none known for this car, Maps shows charge time as unknown",
-                                       g_curve_mode >= 0 ? "EV_AA_CURVE" : "auto: Inster only"); curve_logged = curve_on; }
-    int eff = soc >= 0 ? soc : (soc_known >= 0 ? soc_known : 50);
-    int cur = (int)((long)eff * cap / 100);
+    int soc; const char *src;
+    if (g_soc_override >= 0) { soc = g_soc_override; src = "EV_AA_SOC"; }
+    else {
+        soc = read_soc_can(); src = "CAN";
+        if (soc == 0 && !zero_logged) { zero_logged = 1; lg("CAN display SoC reads 0 %% (utility/ACC mode before the BMS value is up?): treated as unknown"); }
+        if (soc < 1) {
+            soc = -1;
+            /* each D-Bus read forks dbus-send out of AppProjection: every 30 s, every 10 s while no SoC is known */
+            if (!dbus_at || now - dbus_at >= (g_soc < 0 ? 10 : 30)) {
+                dbus_at = now; char rej[80]; int d = read_soc_dbus(rej, sizeof rej);
+                if (d >= 1) { soc = d; src = "D-Bus"; }
+                else {
+                    if (rej[0] && strcmp(rej, rej_last)) { snprintf(rej_last, sizeof rej_last, "%s", rej); lg("D-Bus get_bat_state value REJECTED (not a plausible SoC): '%s'", rej); }
+                    lg("WARN: no SoC from CAN (ndg_canrx) nor a valid one from D-Bus (%s%s); %s", g_dbus_send, d == 0 ? ": it says 0 %, treated as unknown" : "",
+                       g_soc >= 0 ? "keeping the last valid SoC for now" : "not sending a model until one arrives");
+                }
+            }
+        }
+    }
+    if (soc >= 0) {                                   /* a current value */
+        if (g_soc < 0 && strcmp(g_soc_src, "none")) lg("SoC valid again: %d%% from %s", soc, src);
+        g_soc = soc; g_soc_src = src; g_soc_t = now; stale_logged = 0; zero_logged = 0; wait_logged = 0;
+    } else if (g_soc >= 0) {                          /* none now: the last valid one, for up to 120 s */
+        soc = g_soc; src = !strcmp(g_soc_src, "CAN") ? "CAN (last valid)" : !strcmp(g_soc_src, "D-Bus") ? "D-Bus (last valid)" : g_soc_src;
+    } else {
+        if (!wait_logged) { wait_logged = 1; lg("waiting for a valid SoC (CAN display SoC or D-Bus) before the next model"); }
+        return;
+    }
+
+    /* ---- car, battery size, variant (cars.json) */
+    static const struct car_variant *car_logged, *var_logged = (const struct car_variant *)1, *curve_logged = (const struct car_variant *)1;
+    static char why_logged[200]; static int cap_logged = -2; static const char *capsrc_logged;
+    char why[200]; int fixed;
+    const struct car_variant *car = pick_car(why, sizeof why, &fixed);
+    if (car != car_logged) { lg("car data: %s (%s)", car == &CAR_FALLBACK ? CAR_FALLBACK.name : car->car_name, why); car_logged = car; }
+    int cap; const char *capsrc;
+    if (g_cap_set) { cap = g_capacity_wh; capsrc = "EV_AA_CAPACITY_WH"; }
+    else { int c = read_cap_can(); cap = c > 0 ? c : 0; capsrc = "car BMS via CAN"; }
+    const struct car_variant *var, *phys;
+    char vwhy[200];
+    if (fixed) { var = phys = car; snprintf(vwhy, sizeof vwhy, car == &CAR_FALLBACK ? "no car data" : "EV_AA_CAR=%s", car->id); }
+    else {
+        var = pick_variant(car, cap); phys = var;
+        if (car == &CAR_FALLBACK) snprintf(vwhy, sizeof vwhy, "no car data");
+        else if (var) {
+            if (cap > 0) snprintf(vwhy, sizeof vwhy, "%d Wh from %s is in its %d..%d Wh band", cap, capsrc, var->band_lo, var->band_hi);
+            else snprintf(vwhy, sizeof vwhy, "no battery size known: the default variant");
+        } else {
+            if (cap > 0) snprintf(vwhy, sizeof vwhy, "%d Wh from %s is in no variant's band: no charging curve", cap, capsrc);
+            else snprintf(vwhy, sizeof vwhy, "no battery size known and no default variant: no charging curve");
+            phys = pick_variant(car, 0); if (!phys) phys = car;       /* physics from the car's default variant */
+        }
+    }
+    if (var != var_logged || strcmp(vwhy, why_logged)) {
+        if (var) lg("variant: %s [%s%s] (%s)", var->name, var->source, var->verified ? ", verified" : ", unverified", vwhy);
+        else lg("variant: none (%s); physics from %s", vwhy, phys->name);
+        var_logged = var; snprintf(why_logged, sizeof why_logged, "%s", vwhy);
+    }
+    if (cap < 1) { cap = phys->capacity_wh; capsrc = phys == &CAR_FALLBACK ? "fallback estimate" : "cars.json"; }
+    if (cap != cap_logged || capsrc != capsrc_logged) { lg("capacity %d Wh (%s)", cap, capsrc); cap_logged = cap; capsrc_logged = capsrc; }
+
+    /* ---- charging curve: the variant's own; EV_AA_CURVE=1 also gives a variant without one the Inster's (scaled) */
+    const struct car_variant *cv = NULL; const char *cwhy;
+    if (g_curve_mode == 0) cwhy = "EV_AA_CURVE=0";
+    else if (var && var->has_curve) { cv = var; cwhy = g_curve_mode == 1 ? "EV_AA_CURVE=1" : "auto: this variant's cars.json curve"; }
+    else if (g_curve_mode == 1) { cv = &CARS[0]; cwhy = var == &CARS[0] ? "EV_AA_CURVE=1" : "EV_AA_CURVE=1: another car's curve, scaled"; }
+    else cwhy = var ? "no curve for this variant in cars.json" : "no variant matches the battery size";
+    if (cv != curve_logged) {
+        if (cv) lg("charging curve SENT: %s (%s)", cv->name, cwhy);
+        else lg("charging curve NOT sent (%s): Maps shows charge time as unknown", cwhy);
+        curve_logged = cv;
+    }
+
+    int cur = (int)((long)soc * cap / 100);
     if (cur < 1) cur = 1;
     unsigned char *frame; size_t flen;
-    build_frame(&frame, &flen, cur, cap, g_outside_temp, g_road_a, curve_on);
+    build_frame(&frame, &flen, phys, cv, cur, cap, g_outside_temp, g_road_a_set ? g_road_a : phys->road_a);
     /* re-check right before the call: the session may have ended while we read SoC */
     pthread_mutex_lock(&g_mx);
     int still = (g_ss == ss) && g_armed && *(volatile unsigned char *)((char *)ss + SS_OPEN_OFF);
@@ -708,8 +850,8 @@ static void send_tick(void)
         p_qout(router, ch, frame, flen);            /* copies; we free (sendSensorBatch idiom) */
         g_sent++;
         if (g_sent == 1 || soc != g_last_soc || g_sent % 12 == 0)
-            lg("ENERGY MODEL SENT #%lu: %d Wh of %d Wh (soc=%d%%%s) ch=%u len=%zu phone_requested_23=%d",
-               g_sent, cur, cap, eff, soc < 0 ? " [D-Bus read failed: fallback]" : "", (unsigned)ch, flen, g_req23);
+            lg("ENERGY MODEL SENT #%lu: %d Wh of %d Wh (soc=%d%% from %s) car=%s curve=%s ch=%u len=%zu phone_requested_23=%d",
+               g_sent, cur, cap, soc, src, phys->id, cv ? cv->id : "none", (unsigned)ch, flen, g_req23);
         g_last_soc = soc;
     }
     free(frame);
@@ -725,7 +867,7 @@ static void handle_cmd(char *c)
     else if (!strcmp(c, "arm")) { if (!g_valid) g_valid = resolve_and_validate() == 0; arm(); status(); }
     else if (!strcmp(c, "disarm")) { disarm("cmd"); status(); }
     else if (!strcmp(c, "reload")) load_config();
-    else if (!strncmp(c, "soc ", 4)) { set_kv("EV_AA_SOC", c + 4); lg("soc override now %d (-1 = live D-Bus)", g_soc_override); }
+    else if (!strncmp(c, "soc ", 4)) { set_kv("EV_AA_SOC", c + 4); lg("soc override now %d (-1 = live CAN / D-Bus)", g_soc_override); }
     else lg("cmd: unknown (status|arm|disarm|reload|soc N|soc -1)");
 }
 
@@ -755,7 +897,11 @@ static void *worker(void *arg)
                 if (al >= sizeof acc - 1) al = 0;
             }
         } else if (fd < 0) sleep(1);
-        if (time(NULL) - last_send >= 5) { last_send = time(NULL); send_tick(); }
+        /* every 5 s; sooner when the CAN SoC moved by 2 % or more since the last model (at most once a second) */
+        int due = time(NULL) - last_send >= 5;
+        if (!due && g_armed && g_ss && time(NULL) != last_send && g_soc_override < 0) {
+            int s = read_soc_can(); if (s >= 1 && (g_last_soc < 1 || s - g_last_soc >= 2 || g_last_soc - s >= 2)) due = 1; }
+        if (due) { last_send = time(NULL); send_tick(); }
     }
     return NULL;
 }
@@ -796,7 +942,7 @@ EXPORT int ev_aa_model_state(void) { return (g_valid ? 1 : 0) | (g_armed ? 2 : 0
 int main(int argc, char **argv)
 {
     unsigned char *f; size_t n;   /* selftest [0] = without the charging curve (another car) */
-    build_frame(&f, &n, 32830, 49000, 15.0f, 196.0, !(argc > 1 && argv[1][0] == '0'));
+    build_frame(&f, &n, &CARS[0], (argc > 1 && argv[1][0] == '0') ? NULL : &CARS[0], 32830, 49000, 15.0f, 196.0);
     fwrite(f, 1, n, stdout);
     return 0;
 }

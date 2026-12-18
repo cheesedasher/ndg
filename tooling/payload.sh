@@ -36,15 +36,51 @@ ts(){ date +%H:%M:%S 2>/dev/null || cut -d. -f1 /proc/uptime; }
 # re-entering payload.sh (RAM stage NDG_RT=1 keeps the SAME pid across exec; build switch NDG_SWITCHED=1; recon sub-run
 # NDG_RECON_ONLY=1) is NOT a new plug and passes straight through. A dead/stale holder is stolen so a reboot can't wedge it.
 if [ "${NDG_RT:-0}" != 1 ] && [ "${NDG_SWITCHED:-0}" != 1 ] && [ "${NDG_RECON_ONLY:-0}" != 1 ]; then
-  NDG_PLUGLOCK=/tmp/.ndg_plug.lock
+  # mkdir is atomic but the holder pid is written in a SEPARATE step: a duplicate that catches the lock dir in that window
+  # reads an EMPTY pid and must WAIT, not treat it as stale and steal (that let two full bring-ups through; found and fixed
+  # by beckershoff in his fork, ee1c3be, reproduced 40/40 under load). ~5 s with no pid = the winner died -> steal.
+  NDG_PLUGLOCK=/tmp/.ndg_plug.lock; _w=0
   while ! mkdir "$NDG_PLUGLOCK" 2>/dev/null; do
     _hp=$(cat "$NDG_PLUGLOCK/pid" 2>/dev/null)
-    if [ -n "$_hp" ] && [ "$_hp" != "$$" ] && [ -d "/proc/$_hp" ] && tr '\0' ' ' <"/proc/$_hp/cmdline" 2>/dev/null | grep -q payload.sh; then
+    if [ -z "$_hp" ]; then
+      _w=$((_w+1)); [ "$_w" -ge 50 ] && { rm -rf "$NDG_PLUGLOCK" 2>/dev/null; _w=0; }
+      sleep 0.1 2>/dev/null || { sleep 1; _w=$((_w+9)); }; continue
+    fi
+    if [ "$_hp" != "$$" ] && [ -d "/proc/$_hp" ] && tr '\0' ' ' <"/proc/$_hp/cmdline" 2>/dev/null | grep -q payload.sh; then
       exit 0   # another fresh plug is already bringing the session up; this duplicate trigger does nothing
     fi
     rm -rf "$NDG_PLUGLOCK" 2>/dev/null   # stale (holder gone / not a payload.sh): steal it and retry
   done
   echo $$ > "$NDG_PLUGLOCK/pid"
+  # ---- ONE SESSION PER PHYSICAL PLUG (issue #4: usb2root's AppLauncher re-fires VarUpgrade about every 60 s while the
+  # stick stays in, and the lock above is released when payload.sh finishes, so each re-fire started a full new bring-up).
+  # The kernel gives every USB enumeration a new devnum, so <bus>-<devnum> of the stick's USB device identifies THIS plug:
+  # a later trigger with the same id is a re-fire, not a re-plug, and does nothing. A real re-plug gets a new devnum and
+  # runs. If the id cannot be worked out (no sysfs path), there is no guard (old behaviour). NDG_FORCE=1 bypasses it.
+  # (busybox awk: parameters via ENVIRON, not -v, which crashes the car's awk)
+  _plugid(){ _d=$(NDG_M="$1" awk 'index(ENVIRON["NDG_M"] "/", $2 "/") == 1 && length($2) > length(b) { b = $2; d = $1 } END { print d }' /proc/mounts 2>/dev/null)
+    _d=${_d##*/}; [ -n "$_d" ] || return 1
+    _p=$(readlink -f "/sys/class/block/$_d" 2>/dev/null); [ -n "$_p" ] || return 1
+    while [ -n "$_p" ] && [ "$_p" != / ]; do
+      [ -f "$_p/devnum" ] && [ -f "$_p/busnum" ] && { echo "$(cat "$_p/busnum")-$(cat "$_p/devnum")"; return 0; }
+      _p=${_p%/*}; done; return 1; }
+  _pid_now=$(_plugid "$HERE") || _pid_now=""
+  if [ -n "$_pid_now" ] && [ "${NDG_FORCE:-0}" != 1 ] && [ "$(cat /tmp/.ndg_plug.id 2>/dev/null)" = "$_pid_now" ]; then
+    echo "$(cut -d' ' -f1 /proc/uptime) re-trigger ignored (same plug $_pid_now, launcher ${NDG_LAUNCHER:-?})" >> /tmp/.ndg_plug.retrigger 2>/dev/null
+    rm -rf "$NDG_PLUGLOCK"; exit 0
+  fi
+  # FALLBACK when the plug id cannot be worked out (beckershoff 06861ad: on an IONIQ 5 usb2root re-ran payload.sh every few
+  # seconds and each run tore the running session down ~every 2 min): the running session's unplug watcher only ends on a
+  # real unplug, so while it lives this trigger is a re-fire. Only without an id: with one, a quick re-plug (new id) still
+  # runs even if the old watcher has not noticed the unplug yet.
+  if [ -z "$_pid_now" ] && [ "${NDG_FORCE:-0}" != 1 ]; then
+    _lw=$(cat /tmp/.ndg_live_watcher 2>/dev/null)
+    if [ -n "$_lw" ] && [ "$_lw" != "$$" ] && [ -d "/proc/$_lw" ] && { tr '\0' ' ' <"/proc/$_lw/cmdline"; } 2>/dev/null | grep -q payload.sh; then
+      echo "$(cut -d' ' -f1 /proc/uptime) re-trigger ignored (no plug id; the session's unplug watcher $_lw still runs, launcher ${NDG_LAUNCHER:-?})" >> /tmp/.ndg_plug.retrigger 2>/dev/null
+      rm -rf "$NDG_PLUGLOCK"; exit 0
+    fi
+  fi
+  [ -n "$_pid_now" ] && echo "$_pid_now" > /tmp/.ndg_plug.id
   # The RAM stage runs under the SAME pid (exec), so the lock stays valid across the handoff. Release it when this
   # first-stage process actually exits (it does NOT exit on the exec into RAM); a reboot clears /tmp regardless.
   trap '[ "$(cat "$NDG_PLUGLOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$NDG_PLUGLOCK"' EXIT
@@ -63,15 +99,12 @@ case "$TS" in 19700101*|"")
   case "$TS" in 19700101*|"") TS="up$(cut -d. -f1 /proc/uptime 2>/dev/null)s";; esac;;
 esac
 SUBRUN=0      # 1 = a module re-runs this script for its own section only (no hub, no decoder, no Android Auto)
-# >>> mod:recon
 # RECON-ONLY (Tools > Debug > "Full recon"): run only the recon sections into their own logs/<ts>_recon folder.
 SUBRUN="${NDG_RECON_ONLY:-0}"; [ "$SUBRUN" = 1 ] && TS="${TS}_recon"
-# <<< mod:recon
 # OUTPUT LAYOUT (the maintainer: "tidy up the logs output into a single log folder"), in this build's folder:
 #   logs/<ts>/                  one folder per plug: session.log, runner.log, module logs; button runs as <module>-<hhmmss>/
 #   recordings/can/<ts>/        CAN recording (can_all.log + rotated parts)
 #   recordings/screen/<ts>/     screen video / snapshots
-# (Before : NET_<ts>/ and RESULT_<module>_<ts>/ in the stick root.)
 # : the clock is often not set yet at an early boot -> "up5s", which the NEXT early boot would reuse
 # (mixing two sessions' logs). Never reuse a folder: boot<N>_ prefix for clockless names, _<N> suffix otherwise.
 case "$TS" in up*) _n=1; while [ -e "$HERE/logs/boot${_n}_$TS" ] || ls -d "$HERE"/logs/boot${_n}_* >/dev/null 2>&1; do _n=$((_n+1)); done; TS="boot${_n}_$TS";;
@@ -81,6 +114,10 @@ W=/tmp/.ndg; [ "$SUBRUN" = 1 ] && W=/tmp/.ndg_sub   # never wipe the boot run's 
 OUT="$HERE/logs/$TS"; mkdir -p "$OUT"; L="$OUT/session.log"
 echo "NDG SESSION $TS  id=$(id 2>/dev/null)  start=$(ts)  uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)s" >"$L"
 fi
+# Publish the session paths as soon as the log directory exists. Early feature startup can now log
+# into this plug's folder while the UI and CAN decoder finish in parallel.
+echo "$OUT" > /tmp/.ndg_session_dir
+echo "$TS" > /tmp/.ndg_session_ts
 # TIMELINE: "@ <uptime s> <label>" lines (tooling/analysis/payload_timeline.py turns them into a table)
 stamp(){ echo "@ $(cut -d' ' -f1 /proc/uptime 2>/dev/null) $*" >>"$L"; }
 if [ "${NDG_RT:-0}" = 1 ]; then stamp "payload continues from RAM ($CODE)"
@@ -93,21 +130,24 @@ fi
 # The car's busybox has NO `timeout` applet -> a no-op fallback would make EVERY T call un-capped, so one
 # blocking command (e.g. dbus-send --print-reply to a non-answering dest) stalls the whole payload. Shell watchdog instead.
 if command -v timeout >/dev/null 2>&1; then T(){ _t=$1; shift; timeout "$_t" "$@"; }
-else T(){ _t=$1; shift; "$@" & _tp=$!; ( sleep "$_t"; kill -9 "$_tp" 2>/dev/null ) >/dev/null 2>&1 & _tw=$!; wait "$_tp" 2>/dev/null; _tr=$?; kill "$_tw" 2>/dev/null; return "$_tr"; }; fi
-sec(){ echo "" >>"$L"; echo "===== $1  [$(ts) up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)] =====" >>"$L"; sync 2>/dev/null; }   # sync = flush USB each section so an unplug can't truncate the log/outputs
-run(){ _t=$1; shift; echo "+ $*" >>"$L"; T "$_t" "$@" >>"$L" 2>&1; echo "  rc=$? [$(ts)]" >>"$L"; }
+else T(){ _t=$1; shift; "$@" & _tp=$!; ( sleep "$_t"; kill -9 "$_tp" 2>/dev/null ) >/dev/null 2>&1 & _tw=$!; wait "$_tp" 2>/dev/null; _tr=$?; { kill "$_tw"; wait "$_tw"; } >/dev/null 2>&1; return "$_tr"; }; fi   # reap the killed watchdog under a redirect: no "Terminated (sleep ...; kill -9 ...)" job notice in the logs
+sec(){ echo "" >>"$L"; echo "===== $1  [$(ts) up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)] =====" >>"$L"; [ "${2:-}" = nosync ] || sync 2>/dev/null; }   # sync = flush USB each section so an unplug can't truncate the log/outputs
+# (nosync: a deadline section. sync flushes EVERY filesystem; at boot it blocked ~17 s before the hub bind on-car. The
+# 5 s sync loop above still bounds what an unplug can lose.)
+run(){ _t=$1; shift; echo "+ $*" >>"$L"; T "$_t" "$@" >>"$L" 2>&1; _rr=$?; echo "  rc=$_rr [$(ts)]" >>"$L"; return "$_rr"; }   # returns the command's rc (was always 0: `run ... || STOP` never fired)
 
 # ---- BUILD IDENTITY (ndg-build.conf, written by tooling/builds/ndgbuild.py; parsed, never executed) ----
 # NDG_FEATURES = the MODULES.conf modules in this build. A stick without the file (older deploy) = everything.
-NDG_BUILD_DEFAULT=full
+NDG_BUILD_DEFAULT=ndg
 BCF="$CODE/ndg-build.conf"
 NDG_BUILD=$(sed -n 's/^NDG_BUILD=\([a-z0-9]*\)$/\1/p' "$BCF" 2>/dev/null | head -n 1); NDG_BUILD=${NDG_BUILD:-$NDG_BUILD_DEFAULT}
 NDG_NAME=$(sed -n 's/^NDG_NAME=\([A-Za-z0-9 ._-]*\)$/\1/p' "$BCF" 2>/dev/null | head -n 1)
 NDG_VER=$(sed -n 's/^NDG_VER=\([0-9A-Za-z.:_-]*\)$/\1/p' "$BCF" 2>/dev/null | head -n 1)
+NDG_BUILT=$(sed -n 's/^NDG_BUILT=\([0-9-]*\)$/\1/p' "$BCF" 2>/dev/null | head -n 1)   # assembly time (NDG_VER = git release string)
 NDG_DEBUG=$(sed -n 's/^NDG_DEBUG=\([01]\)$/\1/p' "$BCF" 2>/dev/null | head -n 1); NDG_DEBUG=${NDG_DEBUG:-1}
 NDG_FEATURES=$(sed -n 's/^NDG_FEATURES=\([a-z0-9 -]*\)$/\1/p' "$BCF" 2>/dev/null | head -n 1); [ -n "$NDG_FEATURES" ] || NDG_FEATURES=all
 feat(){ case " $NDG_FEATURES " in *" $1 "*|*" all "*) return 0;; esac; return 1; }
-echo "build: ${NDG_NAME:-?} ($NDG_BUILD) ver=${NDG_VER:-?} debug_labels=$NDG_DEBUG modules: $NDG_FEATURES" >>"$L"
+echo "build: ${NDG_NAME:-?} ($NDG_BUILD) ver=${NDG_VER:-?} built=${NDG_BUILT:-?} debug_labels=$NDG_DEBUG modules: $NDG_FEATURES" >>"$L"
 
 # USER SETTINGS: <stick>/ndg-settings.conf, edited from the hub. Created from ndg-settings.default.conf (generated per
 # build) on first plug. KEY=digits only (never sourced). Copy in /tmp/.ndg_settings.conf.
@@ -115,12 +155,25 @@ SETC="$HERE/ndg-settings.conf"; [ -f "$SETC" ] || cp "$CODE/ndg-settings.default
 grep -E '^[A-Z][A-Z0-9_]{1,40}=[0-9]+' "$SETC" 2>/dev/null | sed 's/[^A-Z_0-9=].*//' > /tmp/.ndg_settings.conf
 # keys the stick's file does not have yet (a newer NDG) take this build's default, so a later save from the hub never
 # picks an arbitrary value for them.
-grep -E '^[A-Z][A-Z0-9_]{1,40}=[0-9]+' "$CODE/ndg-settings.default.conf" 2>/dev/null | sed 's/[^A-Z_0-9=].*//' | while IFS='=' read -r _k _v; do
-  grep -q "^$_k=" /tmp/.ndg_settings.conf 2>/dev/null || echo "$_k=$_v" >> /tmp/.ndg_settings.conf; done
-setv(){ sed -n "s/^$1=\([0-9]*\).*/\1/p" /tmp/.ndg_settings.conf 2>/dev/null | head -n 1; }
+# One awk (was a grep per key: ~60 processes at boot).
+grep -E '^[A-Z][A-Z0-9_]{1,40}=[0-9]+' "$CODE/ndg-settings.default.conf" 2>/dev/null | sed 's/[^A-Z_0-9=].*//' |
+  awk -F= 'FILENAME != "-" { h[$1] = 1; next } !($1 in h) { h[$1] = 1; print }' /tmp/.ndg_settings.conf - > /tmp/.ndg_settings.add 2>/dev/null &&
+  cat /tmp/.ndg_settings.add >> /tmp/.ndg_settings.conf; rm -f /tmp/.ndg_settings.add
+# >>> mod:aa-cluster-tbt
+# Maps preconditioning stopped for this route before a re-plug (aa-cluster-tbt/_pcstop.sh): keep its RAM-only override
+[ -f /tmp/.ndg_pc_maps_stop ] && sed 's/^AA_PRECOND=[0-9]*/AA_PRECOND=0/' /tmp/.ndg_settings.conf > /tmp/.ndg_settings.pcs 2>/dev/null && mv -f /tmp/.ndg_settings.pcs /tmp/.ndg_settings.conf
+# <<< mod:aa-cluster-tbt
+# the first KEY= line's leading digits; the shell's own read (setv runs ~40x at plug: was sed + head each time)
+setv(){ while IFS='=' read -r _sk _sv; do [ "$_sk" = "$1" ] && { echo "${_sv%%[!0-9]*}"; return 0; }; done 2>/dev/null < /tmp/.ndg_settings.conf; }
+# PRIVACY (tooling/docs/PRIVACY.md): identifiers are scrubbed while they are written (ndg_scrub, one awk per stream);
+# credentials are never copied. LOG_RAW=1 (Developer tools) keeps raw identifiers for the owner's own debugging.
+. "$CODE/modules/_privacy.sh"; ndg_priv_init "$HERE"
+echo "privacy: $(ndg_raw && echo "LOG_RAW=1 - identifiers kept RAW in this plug's logs (do not share them)" || echo "identifiers scrubbed while logging (LOG_RAW=0)")" >>"$L"
 # DEVELOPER TOOLS (one build): modules marked `debug = 1` in MODULES.conf ship in the build but stay hidden in the
 # hub and skip their plug-time actions unless DEBUG_TOOLS=1 (NDG Settings › Developer tools).
 NDG_DEBUG_MODULES=$(sed -n 's/^NDG_DEBUG_MODULES=\([a-z0-9 -]*\)$/\1/p' "$BCF" 2>/dev/null | head -n 1)
+# MODULES.conf `untested = 1`: hidden in the hub unless TRY_UNTESTED=1 (NDG Settings › Untested features)
+NDG_UNTESTED_MODULES=$(sed -n 's/^NDG_UNTESTED_MODULES=\([a-z0-9 -]*\)$/\1/p' "$BCF" 2>/dev/null | head -n 1)
 DBG=$(setv DEBUG_TOOLS); DBG=${DBG:-0}; dbg(){ [ "$DBG" = 1 ]; }
 echo "developer tools: $(dbg && echo ON || echo off) (${NDG_DEBUG_MODULES:-none})" >>"$L"
 # the hub's choices ("KEY=v  # [0,1] ..." / "[120-320/10]" in the defaults file) -> "KEY spec" lines, for the tap channel
@@ -128,26 +181,21 @@ sed -n 's/^\([A-Z][A-Z0-9_]*\)=[0-9]* *# \[\([0-9,/-]*\)\].*/\1 \2/p' "$CODE/ndg
 
 # processes our modules may leave running (killed on replug and on unplug)
 KILLP="ndg_runner NotifySpeedValueEvent"
-# >>> mod:can-tx
 KILLP="$KILLP CANService"
-# <<< mod:can-tx
-# >>> mod:can-explorer
 KILLP="$KILLP SetCANMicomRecv micom.audio',eavesdrop"
-# <<< mod:can-explorer
-# >>> mod:screen
 KILLP="$KILLP modules/screen/record.sh"
-# <<< mod:screen
-# >>> mod:precond
 KILLP="$KILLP CANService"                              # SIGTERM -> a running preconditioning timer sends the factory cancel
-# <<< mod:precond
-# >>> mod:n-sound
 KILLP="$KILLP modules/n-sound/ .ndg_nsound_bin/ndg_nsound"   # the n-sound supervisors + the synth (aplay then ends on EOF)
 KILLP="$KILLP AppTestAgent"                           # N Sound audio overlay: SIGTERM -> it closes the mixing channel
-# <<< mod:n-sound
-killp(){ for p in /proc/[0-9]*; do c=$(tr '\0' ' ' <"$p/cmdline" 2>/dev/null); for k in "$@"; do case "$c" in *"$k"*) kill "${p#/proc/}" 2>/dev/null; break;; esac; done; done; }
+# kill processes whose command line contains any pattern. pgrep -f when this busybox has it (one process per pattern);
+# else a /proc walk, which forks `tr` per process and took 7-18 s at boot on-car - so callers skip it when nothing of
+# ours can be running (killp_needed).
+killp(){ if command -v pgrep >/dev/null 2>&1; then for k in "$@"; do for q in $(pgrep -f "$k" 2>/dev/null); do [ "$q" = $$ ] || kill "$q" 2>/dev/null; done; done; return; fi
+  for p in /proc/[0-9]*; do c=$(tr '\0' ' ' 2>/dev/null <"$p/cmdline"); for k in "$@"; do case "$c" in *"$k"*) kill "${p#/proc/}" 2>/dev/null; break;; esac; done; done; }
+# anything of a previous NDG session in this boot? (/tmp is RAM: a fresh boot has none of these)
+killp_needed(){ [ -f /tmp/.ndg_menu.state ] || [ -f /tmp/.ndg_runner.pid ] || [ -f /tmp/.ndg_spdmon.pid ] || [ -d /tmp/.ndg_cantx_bus ] || [ -f /tmp/.ndg_hu_alive ]; }
 BIN="$CODE/bin"; [ -d "$BIN" ] || BIN="$CODE"
 
-# >>> mod:startup-confirm
 # ============================================================ 0. STARTUP NOTICE (deadline: before the notice is first drawn) - FIRST
 # press the start-up safety notice's Confirm as soon as the car enables it. The app compiles that screen when it first
 # shows it, so the overlay must be bound before then (AppStandbyClock starts ~6 s after boot; SINON starts us ~5.8 s).
@@ -155,7 +203,51 @@ BIN="$CODE/bin"; [ -d "$BIN" ] || BIN="$CODE"
 if [ "$SUBRUN" != 1 ] && [ "${NDG_RT:-0}" != 1 ] && [ "$(setv STARTUP_CONFIRM)" != 0 ]; then
   NDG_LOG="$L" sh "$CODE/modules/startup-confirm/arm.sh" </dev/null; stamp "startup notice auto-press armed"
 fi
-# <<< mod:startup-confirm
+# >>> mod:android-auto
+# addioCable (LocalPaperAI's wireless CarPlay, a PERSISTENT install) shares wlan0, /run/iap2bt, the iap2bt name and the
+# CarPlay library with our wireless projection: log it, and when our projection starts at plug, stop it for this boot
+# with its own "off" BEFORE the CarPlay premount and our hotspot (android-auto/_addio.sh; nothing deleted).
+if [ "$SUBRUN" != 1 ] && [ "${NDG_RT:-0}" != 1 ] && [ -f "$CODE/modules/android-auto/_addio.sh" ]; then
+  ( . "$CODE/modules/android-auto/_addio.sh"
+    addio_check
+    if addio_installed && { [ "$(setv AA_WIRELESS_AUTO)" = 1 ] || [ "$(setv CP_WIRELESS_AUTO)" = 1 ]; }; then
+      addio_off_before_ndg; fi ) </dev/null
+  stamp "addioCable check done"
+fi
+# <<< mod:android-auto
+# >>> mod:carplay
+# CarPlay media audio shim BEFORE AppProjection first starts (~8-13 s): it then loads with the shim and needs no restart
+# (otherwise the CarPlay worker restarts it once, before wireless AA loads its helper). Only when CarPlay starts at plug.
+if [ "$SUBRUN" != 1 ] && [ "${NDG_RT:-0}" != 1 ] && [ "$(setv CP_WIRELESS_AUTO)" = 1 ] && [ "$(setv CP_AUDIO_SHIM)" != 0 ] && \
+   [ -f "$CODE/modules/carplay/cpaac-premount.sh" ]; then
+  L="$L" BIN="$BIN" sh "$CODE/modules/carplay/cpaac-premount.sh" </dev/null; stamp "CarPlay audio shim premount done"
+fi
+# <<< mod:carplay
+
+# ============================================================ 0a. A NEW PLUG IN THE SAME BOOT: end the previous session's jobs
+# On-car (second plug ~1 min after the first): the previous session's wireless AA kept running from the replaced RAM copy
+# (getcwd errors, logging into the old folder) while the new session re-ran the EV-model / nav-receiver arms next to the
+# old ones. Before the RAM copy is replaced: stop the old runner (its taps keep running), the old arm watchers, and ask a
+# wireless AA instance WITHOUT a phone to stop (the early start below waits for its teardown and starts it fresh; one with
+# a phone connected is left alone). The CAN TX follower gets its normal SIGTERM from the hub step (menu_down) as before.
+if [ "$SUBRUN" != 1 ] && [ "${NDG_RT:-0}" != 1 ]; then
+  _prev=""
+  _rp=$(cat /tmp/.ndg_runner.pid 2>/dev/null); [ -n "$_rp" ] && [ -d "/proc/$_rp" ] && { kill "$_rp" 2>/dev/null; _prev="$_prev runner"; }
+  [ -f /tmp/.ndg_spdmon.pid ] && kill "$(cat /tmp/.ndg_spdmon.pid)" 2>/dev/null
+  _armp=""
+  _armp="$_armp modules/ev-model/arm.sh"
+  _armp="$_armp modules/aa-cluster-tbt/arm.sh"
+  [ -n "$_armp" ] && killp_needed && for _q in $(pidof sh bash 2>/dev/null); do [ "$_q" = $$ ] && continue
+    _c=$(tr '\0' ' ' 2>/dev/null <"/proc/$_q/cmdline"); for _a in $_armp; do case "$_c" in *"$_a"*) kill "$_q" 2>/dev/null; _prev="$_prev arm:$_q"; break;; esac; done; done
+  if [ -f "$CODE/modules/android-auto/_aa_state.sh" ]; then
+    _op=$( . "$CODE/modules/android-auto/_aa_state.sh"; aa_owner_pid )
+    if [ -n "$_op" ]; then
+      if ( . "$CODE/modules/android-auto/_aa_state.sh"; aa_connected ); then _prev="$_prev aa:$_op(phone connected, kept)"
+      else touch /tmp/.ndg_aa_stop; _prev="$_prev aa:$_op(stop requested)"; fi
+    fi
+  fi
+  [ -n "$_prev" ] && { echo "previous session in this boot: stopped/asked to stop:$_prev" >>"$L"; stamp "previous session's jobs stopped"; }
+fi
 
 # ============================================================ 0b. COPY THE BUILD TO RAM (after the deadline-critical bind)
 # Runs in the background while the AA notice probe reads; the switch to RAM happens right after it. Into a NEW folder, then a
@@ -173,14 +265,12 @@ if [ "$SUBRUN" != 1 ] && [ "${NDG_RT:-0}" != 1 ] && [ "${NDG_NO_RT:-0}" != 1 ] &
   else echo "RAM runtime: NOT copied (/tmp free ${_free:-?} KB, need ${_need:-?} KB x3) - running from the stick; pulling it will break taps" >>"$L"; fi
 fi
 
-# >>> mod:android-auto
 # ============================================================ 0. AA NOTICE PROBE (read-only; before any bind/inject)
 # reads the Android Auto first-use-notice state as the car left it, before anything of ours runs (capped at 5 s: the
 # startup notice bind ran just before it; the probe reads AA state only). Log /tmp/.ndg_aa_notice.log, copied into this plug's folder at the end.
 if [ "$SUBRUN" != 1 ] && [ "${NDG_RT:-0}" != 1 ] && [ -f "$CODE/modules/android-auto/_aa_notice_probe.sh" ]; then
   T 5 sh "$CODE/modules/android-auto/_aa_notice_probe.sh" plug </dev/null >/dev/null 2>&1; stamp "AA notice probe done"
 fi
-# <<< mod:android-auto
 if [ -n "$RTCP" ]; then
   wait "$RTCP" 2>/dev/null
   if [ -f "$RT.new/.complete" ]; then
@@ -191,10 +281,43 @@ if [ -n "$RTCP" ]; then
     echo "RAM runtime: exec FAILED - continuing from the stick" >>"$L"
   else echo "RAM runtime: copy incomplete - continuing from the stick" >>"$L"; rm -rf "$RT.new"; fi
 fi
-# >>> mod:android-auto
+# ============================================================ 0c. START-UP SYSTEM LOG CAPTURE (SYSLOG_CAPTURE=1; read-only)
+# Right after the RAM handoff so the first minutes of boot are covered (a vendor app restarted / crashed in the first ~60 s):
+# the vendor apps' process timeline every 2 s for 5 min + snapshots of dmesg, DLT, crash files, ps at plug / +60 s / +180 s
+# into logs/<ts>/system/. Detached, lowest CPU + I/O priority, never waited for (one fork here). modules/syslog/README.md.
+if [ "$SUBRUN" != 1 ] && [ "$(setv SYSLOG_CAPTURE)" = 1 ] && [ -f "$CODE/modules/syslog/_capture.sh" ]; then
+  ( sh "$CODE/modules/syslog/_capture.sh" "$OUT/system" plug ) </dev/null >/dev/null 2>&1 &
+  stamp "system log capture started (background, 5 min) -> system/"
+fi
 _d=$(setv AA_DPI); case "$_d" in ''|*[!0-9]*) _d=240;; esac   # 120-320 (AA page); 240 = factory, no patch
 if [ "$_d" -ge 100 ] && [ "$_d" -le 400 ] && [ "$_d" != 240 ]; then echo "$_d" > /tmp/.ndg_aa_dpi; else rm -f /tmp/.ndg_aa_dpi; fi
-# <<< mod:android-auto
+# Wireless AA is the longest phone-critical startup chain. Start it immediately after the
+# deadline-sensitive bind and RAM handoff, instead of waiting for the hub/CAN setup below.
+# Its module has its own AppProjection wait and firmware guards. Later AA feature injectors run
+# after this launch, giving the native receiver a head start.
+AAEARLY=0
+CP_EARLY=0
+if [ "$SUBRUN" != 1 ] && { [ "$(setv AA_WIRELESS_AUTO)" = 1 ] || [ "$(setv CP_WIRELESS_AUTO)" = 1 ]; }; then
+  _pcb0=$(tr -cd '0-9' < /sys/module/micom/parameters/pcb_version 2>/dev/null | head -c 4)
+  _vbtd0=$(basename "$(readlink -f /tmp/vbtd 2>/dev/null)" 2>/dev/null)
+  case "$_pcb0:$_vbtd0" in 11:*|12:*|*:vbtd-63) echo "wireless projection auto-start ignored: Bluetooth-only head unit ($_pcb0 $_vbtd0)" >>"$L";;
+    *)
+      _pf="$HERE/.ndg_aa_psk"; _psk=$(tr -cd 'A-Za-z0-9' 2>/dev/null < "$_pf" | head -c 32)
+      if [ ${#_psk} -lt 12 ]; then _psk=$(tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 16); [ ${#_psk} -ge 12 ] && printf '%s\n' "$_psk" >"$_pf"; fi
+      if [ ${#_psk} -ge 12 ] && [ "$(setv AA_WIRELESS_AUTO)" = 1 ]; then
+        ( PJ_PSK="$_psk" PJ_WAIT=86400 AA_WAIT_APP=180 sh "$CODE/modules/android-auto/wireless-start.sh" ) >/dev/null 2>&1 </dev/null &
+        AAEARLY=1; echo "AA_WIRELESS_AUTO=1: early wireless receiver startup launched" >>"$L"; stamp "wireless AA launched early (background)"
+      elif [ ${#_psk} -lt 12 ]; then echo "wireless projection auto-start ignored: could not create the per-stick hotspot key" >>"$L"; fi
+      ;;
+  esac
+fi
+if [ "$SUBRUN" != 1 ] && [ "$(setv CP_WIRELESS_AUTO)" = 1 ]; then
+  if [ "$WIFI_HW" = 0 ]; then echo "CP_WIRELESS_AUTO=1 ignored: this head unit has no Wi-Fi radio" >>"$L"
+  elif [ -f "$CODE/modules/carplay/start.sh" ]; then
+    ( CP_AT_PLUG=1 sh "$CODE/modules/carplay/start.sh" ) >/dev/null 2>&1 </dev/null &
+    CP_EARLY=1; echo "CP_WIRELESS_AUTO=1: CarPlay iAP2 worker launched early" >>"$L"; stamp "wireless CarPlay launched early (background)"
+  else echo "CP_WIRELESS_AUTO=1 ignored: CarPlay module is not in this build" >>"$L"; fi
+fi
 
 # ============================================================ 2. HUB (deadline: before Settings is first opened)
 # AppHomeScreen pages hub: ONE vendor file (Settings category grid) gets a small tile+Loader; the pages load from $HSD.
@@ -204,9 +327,8 @@ MSTATE=/tmp/.ndg_menu.state        # mountpoints WE created (one per line) - any
 is_mnt(){ grep -q " $1 " /proc/mounts 2>/dev/null; }   # NOT `mountpoint` (may be absent on the car busybox)
 HSQ=/app/share/AppHomeScreen/qml_new2.0/HomeScreen/Screen_HomeScreen_Submenu_Setup.qml; HSD=/tmp/.ndg_hs
 HUB=0
-# >>> mod:hub
 menu_down(){   # idempotent; safe to call when nothing is up. NOT ndg_canrx: the CAN block owns it
-  killp $KILLP
+  killp_needed && killp $KILLP
   [ -f /tmp/.ndg_spdmon.pid ] && { kill "$(cat /tmp/.ndg_spdmon.pid)" 2>/dev/null; rm -f /tmp/.ndg_spdmon.pid; }
   i=0; while is_mnt "$HSQ" && [ $i -lt 4 ]; do umount "$HSQ" 2>/dev/null || umount -l "$HSQ" 2>/dev/null; i=$((i+1)); done
   [ -f "$MSTATE" ] && while read -r m; do [ -n "$m" ] && { umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null; }; done < "$MSTATE"
@@ -214,7 +336,7 @@ menu_down(){   # idempotent; safe to call when nothing is up. NOT ndg_canrx: the
 }
 [ "$SUBRUN" != 1 ] && HUB=1
 if [ "$HUB" = 1 ]; then
-  sec "HUB (Settings tile + pages; re-entrant)"
+  sec "HUB (Settings tile + pages; re-entrant)" nosync
   [ -f "$MSTATE" ] && echo "previous hub still bound (earlier run / stick replug) -> tearing it down first" >>"$L"
   menu_down
   # Lives in AppHomeScreen so pages can bind the vendor's live models (AppPHEVModel etc.).
@@ -246,7 +368,6 @@ if [ "$HUB" = 1 ]; then
     echo "  Open Settings -> 'NDG >' (top-right) -> pages. (AppHomeScreen NOT restarted; grid re-reads its QML when Settings opens.)" >>"$L"
     stamp "hub bound"
   else echo "  skip: hub pages not on the stick" >>"$L"; fi
-# >>> mod:power-widget
   if dbg; then   # developer tool (DEBUG_TOOLS=1)
   # Live kW graph in the COMPASS split-screen slot (dev widget), bound at plug: AppHomeScreen caches the compass screen
   # once shown, so a later bind is invisible until a restart (on-car).
@@ -259,9 +380,7 @@ if [ "$HUB" = 1 ]; then
     else echo "  WARN: compass bind failed" >>"$L"; fi
   else echo "  compass graph: skip (target/panel missing or already bound)" >>"$L"; fi
   else echo "  compass graph: off (developer tools off)" >>"$L"; fi
-# <<< mod:power-widget
 fi
-# <<< mod:hub
 
 if [ "$SUBRUN" != 1 ]; then
 # ============================================================ 3. CAR IDENTITY + BUILD JSON
@@ -281,7 +400,7 @@ _pvv=$(printf '%s' "$_ahs" | sed -n 's/.* -pvv:\(0x[0-9A-Fa-f]*\).*/\1/p' | tr '
 _gui=$(printf '%s' "$_ahs" | sed -n 's/.* -gui:\([0-9]\).*/\1/p')
 # vehicle codes (hidden-widgets/MODEL-SEGMENTATION.md, the launcher table of fw 260820/260128)
 case "$_pvv" in 0x55) _pc=AX;; 0x26) _pc=NE;; 0x37) _pc=CE;; 0x1d) _pc=CV;; 0x0d) _pc=OS;; 0x24) _pc=OSPE;; 0x09) _pc=AEPE;;
-  0x1c) _pc=SG2;; 0x56) _pc=SG2MY25;; 0x40) _pc=SK3;; 0x30) _pc=DE;; *) _pc="";; esac
+  0x0a) _pc=CD;; 0x1c) _pc=SG2;; 0x56) _pc=SG2MY25;; 0x40) _pc=SK3;; 0x30) _pc=DE;; *) _pc="";; esac
 [ -z "$_ct" ] && [ -n "$_pc" ] && { _ct=$_pc; _ctsrc="AppHomeScreen -pvv:$_pvv"; }
 [ -z "$_ct" ] && { _ct=$(sed -n 's/^CARTYPE=\([A-Za-z0-9]*\)$/\1/p' /tmp/.ndg_car.conf 2>/dev/null | head -n 1); _ctsrc="earlier plug this boot"; }
 [ -z "$_gui" ] && _gui=$(sed -n 's/^GUI=\([0-9]\)$/\1/p' /tmp/.ndg_car.conf 2>/dev/null | head -n 1)
@@ -315,24 +434,21 @@ echo "wi-fi: WIFI_HW=$WIFI_HW ($_wsrc) pcb_version=${_pcb:-?} bt=${_hcd:-?} vbtd
 # (CAN transmit on anything but an Inster) are shown but refused. -> /tmp/.ndg_support.json + EV_MODEL_OK in ndg_car.conf.
 sh "$CODE/modules/core/_support.sh" >>"$L" 2>&1
 _drop=""          # modules whose pages/cards the hub hides on this car (none now: see the support tiers)
-# >>> mod:ev-model
 EVOK=$(sed -n 's/^EV_MODEL_OK=\([01]\)$/\1/p' /tmp/.ndg_car.conf 2>/dev/null | tail -n 1); EVOK=${EVOK:-0}
-# <<< mod:ev-model
 # /tmp/.ndg_build.json: the hub hides what this build/car does not have (format: tooling/modules/MODULES.conf header)
 _fj=""; for _f in $NDG_FEATURES; do case " $_drop " in *" $_f "*) continue;; esac; _fj="${_fj:+$_fj,}\"$_f\""; done
 _dj=""; for _f in $NDG_DEBUG_MODULES; do _dj="${_dj:+$_dj,}\"$_f\""; done
-printf '{"build":"%s","name":"%s","ver":"%s","debug":%s,"features":[%s],"dbgmods":[%s],"car":"%s","inster":%s}\n' "$NDG_BUILD" "$NDG_NAME" "$NDG_VER" "$NDG_DEBUG" "$_fj" "$_dj" "$_ct" "$INSTER" > /tmp/.ndg_build.json.tmp && mv -f /tmp/.ndg_build.json.tmp /tmp/.ndg_build.json
+_uj=""; for _f in $NDG_UNTESTED_MODULES; do _uj="${_uj:+$_uj,}\"$_f\""; done
+printf '{"build":"%s","name":"%s","ver":"%s","built":"%s","debug":%s,"features":[%s],"dbgmods":[%s],"untmods":[%s],"car":"%s","inster":%s}\n' "$NDG_BUILD" "$NDG_NAME" "$NDG_VER" "$NDG_BUILT" "$NDG_DEBUG" "$_fj" "$_dj" "$_uj" "$_ct" "$INSTER" > /tmp/.ndg_build.json.tmp && mv -f /tmp/.ndg_build.json.tmp /tmp/.ndg_build.json
 stamp "car identity + build json written"
 [ -f "$CODE/modules/core/switch-build.sh" ] && sh "$CODE/modules/core/switch-build.sh" status >>"$L" 2>&1   # builds on this stick -> /tmp/.ndg_builds.json
-echo "$OUT" > /tmp/.ndg_session_dir          # this plug's folder (module logs that are not per-run)
-echo "$TS" > /tmp/.ndg_session_ts; echo "$HERE/recordings" > /tmp/.ndg_rec_dir   # recordings/can|screen/<ts>/
+echo "$HERE/recordings" > /tmp/.ndg_rec_dir   # recordings/can|screen/<ts>/
 
-# >>> mod:can-rx
 # ============================================================ 4. CAN DECODER (receive-only; never transmits, never touches link state)
 # Same frames AppHomeScreen's QCANControllerListener reads. Listens on EVERY /sys/class/net/canN; decodes live values into
 # /tmp/.ndg_can.json (dash pages) + /tmp/.ndg_fast.json, and - CAN_RECORD=1 - records every frame of every bus to
 # $OUT/can_all.log from plug until unplug (rotates at 50 MB). Killed on unplug by the watchdog.
-killp ndg_canrx   # replug: old instance
+killp_needed && killp ndg_canrx   # replug: old instance (fresh boot: nothing to kill, skip the slow scan)
 cp "$BIN/ndg_canrx" "$W/ndg_canrx" 2>/dev/null && chmod 0755 "$W/ndg_canrx"   # the stick is noexec: run it from tmpfs
 rm -f /tmp/.ndg_canrec.pause
 # can1 sources are permanent. Read by ndg_canrx + runner.
@@ -344,29 +460,23 @@ CANRECF="$HERE/recordings/can/$TS/can_all.log"
 if [ "$CANREC" = 1 ]; then mkdir -p "${CANRECF%/*}"; printf '%s\n' "$CANRECF" > /tmp/.ndg_canrec.tmp && mv -f /tmp/.ndg_canrec.tmp /tmp/.ndg_canrec
 else rm -f /tmp/.ndg_canrec; fi
 if [ -x "$W/ndg_canrx" ]; then
-  "$W/ndg_canrx" /tmp/.ndg_can.json - 0 >>"$OUT/canrx.log" 2>&1 </dev/null &
+  NDG_LOG_RAW=$(setv LOG_RAW) "$W/ndg_canrx" /tmp/.ndg_can.json - 0 >>"$OUT/canrx.log" 2>&1 </dev/null &   # LOG_RAW=0: 0x515-0x517 + VIN-shaped frames zeroed
   echo "CAN decoder (receive-only) pid=$! (all canN -> /tmp/.ndg_can.json); recording $([ "$CANREC" = 1 ] && echo "ON -> $CANRECF" || echo "off (CAN_RECORD=0)")" >>"$L"
   if [ "$CANREC" = 1 ]; then _fk=$(df -Pk "$HERE" 2>/dev/null | tail -n 1 | sed 's/  */ /g' | cut -d' ' -f4)
     # estimate from the parked capture: 1.20 MB in 90 s = 13.0 KB/s ~ 48 MB/h (98 % of it is can1)
     echo "  recording: expect ~48 MB/h; stick free ${_fk:-?} KB -> ~$(( ${_fk:-0} / 1024 / 48 )) h; ndg_canrx logs the measured rate to canrx.log every 10 min" >>"$L"; fi
   stamp "CAN decoder started"
 else echo "CAN decoder: bin/ndg_canrx missing" >>"$L"; fi
-# <<< mod:can-rx
-# >>> mod:can-tx
 rm -f /tmp/.ndg_cantx.logpath   # every plug: a new CAN TX log in this plug's folder
-# <<< mod:can-tx
 
 # ============================================================ 5. ANDROID AUTO ARMING (deadline: before the phone connects)
 # The phone reads services / density once per connection, so the AppProjection patches go in as early as possible.
-# >>> mod:ev-model
 if [ "$(setv AA_EV_MODEL)" = 1 ]; then
   if [ "$EVOK" = 1 ]; then
     ( EV_AA_WAIT=240 EV_AA_WATCH=900 sh "$CODE/modules/ev-model/arm.sh" ) >/dev/null 2>&1 </dev/null &
     echo "EV model: launched in background (waits <=240 s for AppProjection)" >>"$L"; stamp "EV model launched (background)"
   else echo "EV model: REFUSED - car is $([ "$INSTER" = 0 ] && echo "not an Inster (type $_ct)" || echo "of unknown type (start the car with the stick in)"); its range model is the Inster's" >>"$L"; fi
 fi
-# <<< mod:ev-model
-# >>> mod:aa-cluster-tbt
 # AA turn-by-turn -> cluster (AA_CLUSTER_TBT=1) and Maps -> preconditioning (AA_PRECOND=1/2): 86 injects the nav receiver
 # into AppProjection BEFORE the phone connects and starts the follower (CANService nav-follow, idle = no TX).
 # Unplug: the watchdog SIGTERMs CANService -> it clears the cluster and exits.
@@ -375,31 +485,35 @@ if [ "$(setv AA_CLUSTER_TBT)" = 1 ] || [ "$_pc" = 1 ] || [ "$_pc" = 2 ]; then
   ( AA_NAV_WAIT=240 sh "$CODE/modules/aa-cluster-tbt/arm.sh" ) >/dev/null 2>&1 </dev/null &
   echo "AA_CLUSTER_TBT=$(setv AA_CLUSTER_TBT) AA_PRECOND=${_pc:-0}: launched in background (nav receiver -> AppProjection, CANService follower)" >>"$L"
 fi
-# <<< mod:aa-cluster-tbt
-# >>> mod:android-auto
-# Wireless AA hotspot password: per stick, random, kept on the stick (.ndg_aa_psk). The phone gets it over Bluetooth at
-# every connection, so it never has to be typed. Exported, so every later start (hub taps via the runner) uses it.
-_pf="$HERE/.ndg_aa_psk"; _psk=$(tr -cd 'A-Za-z0-9' 2>/dev/null < "$_pf" | head -c 32)
-if [ ${#_psk} -lt 12 ]; then _psk=$(tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 16); [ ${#_psk} -ge 12 ] && printf '%s\n' "$_psk" > "$_pf"; fi
-[ ${#_psk} -ge 12 ] && export PJ_PSK="$_psk"
+# AA_NAVI_MUTE=1: navi_mute.so -> AppNavi, so the factory nav's own cluster frames (free-drive lane strips, no-route arrows)
+# stop fighting ours while AA or CarPlay guides; it mutes only while CANService keeps /tmp/.ndg_navi_mute fresh, and
+# refuses any AppNavi build / car family it has no landmarks for (Oldcustard e9a83a9; 2D landmarks added here).
+if [ "$(setv AA_NAVI_MUTE)" = 1 ] && { [ "$(setv AA_CLUSTER_TBT)" = 1 ] || [ "$(setv CP_CLUSTER_TBT)" = 1 ]; }; then
+  ( NAVI_MUTE_WAIT=240 sh "$CODE/modules/aa-cluster-tbt/navi_mute.sh" ) >/dev/null 2>&1 </dev/null &
+  echo "AA_NAVI_MUTE=1: launched in background (navi_mute.so -> AppNavi)" >>"$L"
+fi
+# Profile (vehicle settings): applied ON COMMAND only (Profile page › Apply now), never at plug (2026-12-17).
+# Wireless AA hotspot password is staged before the early launch; manual starts still generate
+# their own fallback inside wireless.sh.
 # session watcher (wired / wireless / none -> /tmp/.ndg_aa_session) for the Android Auto page and re-arming
 [ -f "$CODE/modules/android-auto/_aa_session_watch.sh" ] && { ( sh "$CODE/modules/android-auto/_aa_session_watch.sh" "$HERE" ) </dev/null >/dev/null 2>&1 & }
 # wireless Android Auto at plug (AA_WIRELESS_AUTO=1). 77 waits for AppProjection itself and keeps ONE instance.
-AAEARLY=0; [ "$(setv AA_WIRELESS_AUTO)" = 1 ] && AAEARLY=1
-if [ "$AAEARLY" = 1 ] && [ "$WIFI_HW" = 0 ]; then AAEARLY=0; echo "AA_WIRELESS_AUTO=1 ignored: this head unit has no Wi-Fi chip (pcb_version ${_pcb:-?})" >>"$L"; fi
 if [ "$AAEARLY" = 1 ]; then
-  ( PJ_WAIT=86400 AA_WAIT_APP=180 sh "$CODE/modules/android-auto/wireless-start.sh" ) >/dev/null 2>&1 </dev/null &
-  echo "AA_WIRELESS_AUTO=1: wireless Android Auto started at plug (waits for the projection app + the phone; Stop / Revert / reboot = stop)" >>"$L"
-  stamp "wireless AA launched (background)"
+  echo "AA_WIRELESS_AUTO=1: early receiver/AP startup is running alongside UI and CAN setup" >>"$L"
+  # the early start died (e.g. AppProjection restarted under it): start it once more here (Oldcustard 59baa46)
+  _aast=$(sed 's/^[^ ]* //' /tmp/.ndg_aa_status 2>/dev/null | head -n 1)
+  if ! ( . "$CODE/modules/android-auto/_aa_state.sh"; aa_owner_pid >/dev/null ); then
+    case "$_aast" in STOP:*)   # only a start that reported its stop; "no status yet" may still be starting (never race it)
+      ( AA_IF_RUNNING=keep PJ_PSK="$_psk" PJ_WAIT=86400 AA_WAIT_APP=180 sh "$CODE/modules/android-auto/wireless-start.sh" ) >/dev/null 2>&1 </dev/null &
+      echo "AA_WIRELESS_AUTO=1: the early start is gone ($_aast) - starting it again here" >>"$L";; esac
+  fi
 else
-  # the USB cable: the helper in AppProjection for a size / notice / auto-open choice (76 wired mode; no hotspot, no vbtd)
-  _d=$(setv AA_DPI); if { [ -n "$_d" ] && [ "$_d" != 240 ]; } || [ "$(setv AA_NOTICE_SKIP)" = 1 ] || [ "$(setv AA_AUTO_OPEN)" = 1 ]; then
+  # the USB cable: the helper in AppProjection for a size / notice / auto-open / navigation-priority choice (76 wired mode; no hotspot, no vbtd)
+  _d=$(setv AA_DPI); _nf=$(setv AA_NAV_FOCUS); if { [ -n "$_d" ] && [ "$_d" != 240 ]; } || [ "$(setv AA_NOTICE_SKIP)" = 1 ] || [ "$(setv AA_AUTO_OPEN)" = 1 ] || { [ -n "$_nf" ] && [ "$_nf" != 0 ]; }; then
     ( NDG_AA_MODE=wired AA_WAIT_APP=180 sh "$CODE/modules/android-auto/wireless.sh" ) >/dev/null 2>&1 </dev/null &
-    echo "Android Auto helper for the USB cable started at plug (AA_DPI=${_d:-240} AA_NOTICE_SKIP=$(setv AA_NOTICE_SKIP) AA_AUTO_OPEN=$(setv AA_AUTO_OPEN))" >>"$L"
+    echo "Android Auto helper for the USB cable started at plug (AA_DPI=${_d:-240} AA_NOTICE_SKIP=$(setv AA_NOTICE_SKIP) AA_AUTO_OPEN=$(setv AA_AUTO_OPEN) AA_NAV_FOCUS=${_nf:-0})" >>"$L"
     stamp "wired AA helper launched (background)"; fi
 fi
-# <<< mod:android-auto
-# >>> mod:n-sound
 # N Sound (virtual engine through the media audio): at plug ONLY with NSOUND_AUTO=1 (default 0). 87 waits up to 120 s for the
 # audio stack (mediamanager + sound card) and follows the CAN decoder's fast feed; silent while there is no data. Unplug = stop.
 if [ "$(setv NSOUND_AUTO)" = 1 ] && [ -f "$CODE/modules/n-sound/start.sh" ]; then
@@ -407,10 +521,8 @@ if [ "$(setv NSOUND_AUTO)" = 1 ] && [ -f "$CODE/modules/n-sound/start.sh" ]; the
   echo "NSOUND_AUTO=1: N Sound (virtual engine) started at plug; waits for the audio stack; Stop on its page / unplug = stop" >>"$L"
   stamp "N Sound launched (background)"
 fi
-# <<< mod:n-sound
 fi   # SUBRUN != 1
 
-# >>> mod:hub
 # ============================================================ 6. TAP CHANNEL + RUNNER (hub actions)
 # TAP CHANNEL (hub -> runner), NO writes by AppHomeScreen: each script gets a file in our OWN strictatime tmpfs; a tap =
 # the page READS that file via async XHR (file://), which bumps its atime; the runner polls `stat -c %X`.
@@ -419,22 +531,30 @@ fi   # SUBRUN != 1
 if [ "$HUB" = 1 ]; then
   TAPDIR=/tmp/.ndg_tap; mkdir -p "$TAPDIR"
   if ! is_mnt "$TAPDIR"; then mount -t tmpfs -o strictatime,size=8m,nr_inodes=4096,mode=0755 ndgtap "$TAPDIR" 2>>"$L" && echo "$TAPDIR" >> "$MSTATE"; fi
-  for f in "$TAPDIR"/*; do [ -f "$f" ] && case "$(basename "$f")" in *.sh) case "$(basename "$f")" in u_*) ;; *) rm -f "$f";; esac;; esac; done # pre- tap names
-  for f in "$CODE"/modules/*/*.sh; do _a=$(basename "$f" .sh); case "$_a" in _*) continue;; esac
-    _m=$(basename "$(dirname "$f")"); echo tap > "$TAPDIR/$_m.$_a"; done
+  for f in "$TAPDIR"/*; do [ -f "$f" ] && case "${f##*/}" in u_*) ;; *.sh) rm -f "$f";; esac; done # pre- tap names
+  # names by parameter expansion (was basename x2 + dirname per script: ~250 processes at boot)
+  for f in "$CODE"/modules/*/*.sh; do _a=${f##*/}; _a=${_a%.sh}; case "$_a" in _*) continue;; esac
+    _m=${f%/*}; _m=${_m##*/}; echo tap > "$TAPDIR/$_m.$_a"; done
   # settings choices: the page READS $TAPDIR/aa/<KEY>_<value>; the settings-apply tap saves the newest per key.
   # Keys + values = this build's defaults file ("# [0,1]" / "# [120-320/10]"). Seed so the newest atime = the current value.
   mkdir -p "$TAPDIR/aa"
   while read -r k ch; do case "$ch" in
       *-*/*) v=${ch%%-*}; r=${ch#*-}; hi=${r%/*}; st=${r#*/}; while [ "$v" -le "$hi" ]; do echo p > "$TAPDIR/aa/${k}_$v"; v=$((v+st)); done;;
-      *) for v in $(echo "$ch" | tr ',' ' '); do echo p > "$TAPDIR/aa/${k}_$v"; done;; esac; done < /tmp/.ndg_choices
-  sleep 1; while read -r k ch; do v=$(setv $k); [ -f "$TAPDIR/aa/${k}_$v" ] && cat "$TAPDIR/aa/${k}_$v" >/dev/null; done < /tmp/.ndg_choices
+      *) _IFS=$IFS; IFS=,; for v in $ch; do echo p > "$TAPDIR/aa/${k}_$v"; done; IFS=$_IFS;; esac; done < /tmp/.ndg_choices
+  # mark the current value of each key: a READ moves its atime (the shell's own read, no cat/sed per key)
+  _seed=/tmp/.ndg_settings.conf
+  # >>> mod:aa-cluster-tbt
+  # Maps preconditioning stopped for this route: seed the stick's AA_PRECOND, not the RAM override (a 0 there would read as a pick)
+  _pcr=$(sed -n 's/^PC=\([0-9]*\).*/\1/p' /tmp/.ndg_pc_maps_stop 2>/dev/null | head -n 1)
+  [ -n "$_pcr" ] && sed "s/^AA_PRECOND=[0-9]*/AA_PRECOND=$_pcr/" /tmp/.ndg_settings.conf > /tmp/.ndg_settings.seed 2>/dev/null && _seed=/tmp/.ndg_settings.seed
+  # <<< mod:aa-cluster-tbt
+  sleep 1; _seen=" "; while IFS='=' read -r k v; do case "$_seen" in *" $k "*) continue;; esac; _seen="$_seen$k "   # first line wins (= setv)
+    v=${v%%[!0-9]*}; [ -f "$TAPDIR/aa/${k}_$v" ] && read -r _x < "$TAPDIR/aa/${k}_$v"; done < "$_seed"; rm -f /tmp/.ndg_settings.seed
   echo "tap channel: $TAPDIR ($(grep " $TAPDIR " /proc/mounts | cut -d' ' -f4)) files=$(ls "$TAPDIR" | wc -l) choices=$(ls "$TAPDIR/aa" | wc -l)" >>"$L"
   : > /tmp/.ndg_ui.json
   JSON=/tmp/.ndg_ui.json PAYDIR="$CODE/payloads" MODDIR="$CODE/modules" TAPDIR="$TAPDIR" RUNLOGDIR="$OUT" sh "$CODE/ndg_runner.sh" >>"$OUT/runner.log" 2>&1 </dev/null &
   echo "runner pid=$! (log -> $OUT/runner.log)" >>"$L"; stamp "runner started"
 fi
-# <<< mod:hub
 # STICK PULLED (the maintainer: the stick is no longer a kill switch; a reboot without it is the failsafe): everything keeps
 # running from RAM. Only what needs the stick stops: (1) logging: the eavesdrop captures, CAN recording, the sync loop; every
 # later log goes to /tmp/.ndg_nolog, a 4 MB tmpfs (a re-created mount dir can never fill RAM); /tmp/.ndg_nousb tells modules
@@ -449,20 +569,18 @@ if [ "$SUBRUN" != 1 ]; then
     [ -f /tmp/.ndg_canrec ] && : > /tmp/.ndg_canrec.pause
     echo "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null) uptime $(cut -d' ' -f1 /proc/uptime): stick removed - logging stopped, CAN transmit stopped, everything else keeps running (reboot without the stick = factory)" > /tmp/.ndg_nolog/unplugged.txt
   ) >/dev/null 2>&1 </dev/null &
+  echo $! > /tmp/.ndg_live_watcher   # the re-fire fallback at the top: alive = the stick never left
   echo "unplug watcher pid=$! (stick pulled => logging + CAN transmit stop; the rest keeps running from RAM)" >>"$L"
 cat > "$OUT/INDEX.txt" <<NDGIDX
 NDG plug session $TS  (${NDG_NAME:-NDG}, build $NDG_BUILD; one folder per plug in logs/; recordings in ../../recordings/)
   session.log               payload.sh main log (sections, car identity, "@ <uptime>" timeline stamps)
   INDEX.txt                 this file
-# >>> mod:can-rx
-  canrx.log                 CAN decoder (receive-only) messages: buses found, rate
+  canrx.log                 CAN decoder (receive-only) messages: buses found, per-bus summary, rate
   ../../recordings/can/$TS/can_all.log[.1 .2 ...]   CAN recording (Developer tools + CAN_RECORD=1): every CAN frame,
-                            plug to unplug ("<t_ms> canN <ID> <dlc> <bytes>", '#' = comments). 50 MB per part. Replay: ndg_canrx --replay
-# <<< mod:can-rx
+                            plug to unplug ("<t_ms> <if> <ID> <dlc|F<len>=CAN FD> <bytes>", '#' = comments). 50 MB per part. Replay: ndg_canrx --replay
   runner.log, <script>.log  hub buttons + their output
-# >>> mod:startup-confirm
+  system/                   start-up system logs (SYSLOG_CAPTURE=1): SUMMARY.txt first, timeline.txt = vendor app restarts
   startup/                  what the start-up notice waited for (copied ~100 s after start)
-# <<< mod:startup-confirm
   <module>-<hhmmss>/        single runs of a module that has its own log (hub buttons)
   ../../recordings/screen/$TS/   screen video / snapshots (Developer tools › Screen)
 car identity: type=${_ct:-?} optCanDB=${_cdb:-?} inster=$INSTER
@@ -470,7 +588,6 @@ NDGIDX
 stamp "INDEX written"
 fi
 
-# >>> mod:can-explorer
 # ============================================================ 7. HU CAN-TX EAVESDROP (listen-only)
 if [ "$SUBRUN" != 1 ]; then
 # HU CAN-TX CAPTURE (c, LISTEN-ONLY): every SetCANMicomRecv call ANY app makes = exactly the frames the head unit
@@ -498,7 +615,7 @@ for m in $NDG_DBM; do NDG_DBPOL="$NDG_DBPOL<allow send_type=\"method_call\" send
 # prompt over the radio shows which calls open the speakers. Same root-only shape, the whole interface; still listen-only.
 NDG_DBPOL="$NDG_DBPOL<allow send_type=\"method_call\" send_interface=\"com.lge.car.micom.audio\"/><allow receive_type=\"method_call\" receive_interface=\"com.lge.car.micom.audio\" eavesdrop=\"true\"/>"
 NDG_DBPOL="$NDG_DBPOL</policy>"
-NDG_DBP=""; for p in /proc/[0-9]*; do case "$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)" in *dbus-daemon*--system*) NDG_DBP=${p#/proc/}; break;; esac; done   # systemd: --nopidfile
+NDG_DBP=""; for p in $(pidof dbus-daemon 2>/dev/null); do case "$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)" in *--system*) NDG_DBP=$p; break;; esac; done   # systemd: --nopidfile (only the dbus-daemons, not a /proc walk)
 if grep -q 'eavesdrop="true"' "$NDG_DBC" 2>/dev/null; then echo "hu_can_tx: system.conf already allows eavesdropping" >>"$L"
 elif [ -z "$NDG_DBP" ]; then echo "hu_can_tx: system dbus-daemon pid not found - eavesdrop policy NOT loaded (capture will stay empty)" >>"$L"
 else mkdir -p "$NDG_DBT" && sed "s#</busconfig>#<!-- NDG hu_can_tx (RAM-only, listen-only) -->$NDG_DBPOL</busconfig>#" "$NDG_DBC" > "$NDG_DBT/system.conf" 2>/dev/null
@@ -511,24 +628,57 @@ else mkdir -p "$NDG_DBT" && sed "s#</busconfig>#<!-- NDG hu_can_tx (RAM-only, li
   else echo "hu_can_tx: could not prepare/bind the policy copy - eavesdrop policy NOT loaded" >>"$L"; fi
   rm -rf "$NDG_DBT"
 fi
-for p in /proc/[0-9]*; do c=$(tr '\0' ' ' <"$p/cmdline" 2>/dev/null); case "$c" in *SetCANMicomRecv*|*"micom.audio',eavesdrop"*) kill "${p#/proc/}" 2>/dev/null;; esac; done
+# a previous session's monitors (pgrep, not a /proc walk with a `tr` per process: that took ~10-17 s at boot on-car)
+killp_needed && killp SetCANMicomRecv "micom.audio',eavesdrop"
 ( dbus-monitor --system "type='method_call',interface='com.lge.car.micom.audio',eavesdrop='true'" "type='signal',interface='com.lge.car.micom.audio'" 2>&1 |
-  while IFS= read -r l; do printf '%s %s\n' "$(cut -d' ' -f1 /proc/uptime)" "$l"; done >> "$OUT/hu_audio.log" ) </dev/null &
+  awk '{ getline u < "/proc/uptime"; close("/proc/uptime"); split(u, w, " "); print w[1] " " $0; fflush() }' >> "$OUT/hu_audio.log" ) </dev/null &
 set --; for m in $NDG_DBM; do set -- "$@" "type='method_call',interface='com.lge.car.micom.can',member='$m',eavesdrop='true'"; done
-# + the last 0x115 / 0x123 / 0x1E7 payload ANY app asked MICOM to send -> /tmp/.ndg_hu_<id> (8 hex bytes, RAM).
-#   AppNavi keeps sending its own no-route 0x115 (type 08, compass) and 0x1E7 while Android Auto guides, which overwrites
-# our arrow until our next frame (on-car: up to 25 s blank). CANService nav-follow reads these files and re-sends its
-#   current frame when another app's differs. Listen-only like the rest of this capture.
-( dbus-monitor --system "$@" 2>&1 |
-  while IFS= read -r l; do printf '%s %s\n' "$(cut -d' ' -f1 /proc/uptime)" "$l" >> "$OUT/hu_can_tx.log"
-    case "$l" in *member=SetCANMicomRecv*) _nx=1; continue;; "method "*|"signal "*|"error "*) _nx=0; continue;; esac
-    [ "${_nx:-0}" = 1 ] || continue
-    set -- $l
-    case "$1 $2 $3" in "01 15 08"|"01 23 08"|"01 e7 08") _nx=0
-      printf '%s %s %s %s %s %s %s %s\n' "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" > "/tmp/.ndg_hu_$2.tmp" && mv -f "/tmp/.ndg_hu_$2.tmp" "/tmp/.ndg_hu_$2";;
-    [0-9a-f][0-9a-f]\ [0-9a-f][0-9a-f]\ [0-9a-f][0-9a-f]) _nx=0;;
-    esac
-  done ) </dev/null &
+# + the last 0x115 / 0x123 / 0x1E7 (and route state 0x227 / 0x0C7, 3D-High 0x4CC / 0x640 / 0x4E8; TP lane strips 0x4E1 /
+#   0x680, first 8 payload bytes) payload ANOTHER app asked MICOM to send -> /tmp/.ndg_hu_<lo byte> (RAM):
+#   "<8 hex bytes> <sender> <uptime>". AppNavi keeps sending its own no-route 0x115 (type 08 = compass, on every heading
+#   change) and 0x1E7 while Android Auto guides, which overwrites our arrow until our next frame. CANService nav-follow reads
+#   these files and re-sends its current frame when another app's differs. Listen-only like the rest of this capture.
+# SELF-ECHO FIX (on-car: our own frames came back as "another app" 76-137 s late): (1) CANService's own calls are NOT
+#   written to /tmp/.ndg_hu_<id> (every CANService publishes its unique bus name as a file in /tmp/.ndg_cantx_bus/; only its
+#   last own 0x115 goes to /tmp/.ndg_hu_self, for a listener-lag estimate); (2) no process per line any more (the old
+#   `cut` per line + an open/close of the stick log per line fell behind the bus): the uptime comes from the shell builtin
+#   `read`, the log is one open stream; (3) the RAM files are written BEFORE the stick append. /tmp/.ndg_hu_alive is touched
+#   once per second of traffic (CANService: listener running = no keep-alive needed).
+# PRIVACY: the street / destination-name text the head unit sends to the cluster (ISO-TP 0x49B, 3D-High 0x6E7) is
+#   replaced by "(text hidden)" in the log (header bytes kept: ID, length, type); LOG_RAW=1 keeps it. Inline, no fork.
+_hr=$(setv LOG_RAW); mkdir -p /tmp/.ndg_cantx_bus 2>/dev/null
+# TIMING FIX (2026-12-17): this was a `while read` loop. busybox ash reads a pipe one byte per syscall, so on a busy bus
+#   (~300k lines a plug) it fell up to ~35 s behind: the log's uptimes were late (settings-capture diffs failed) and so were
+#   the /tmp/.ndg_hu_<id> files CANService re-asserts from. One buffered awk does the same work. busybox 1.23 awk rules
+#   (DEV-GUIDE): no printf, no -v (ENVIRON), never `name (` in an expression.
+( NDG_HR="$_hr" dbus-monitor --system "$@" 2>&1 | NDG_HR="$_hr" awk '
+  { getline u < "/proc/uptime"; close("/proc/uptime"); split(u, w, " "); up = w[1]; sec = int(up)
+    if (sec != hs){ hs = sec; al = "/tmp/.ndg_hu_alive"; print "" > al; close(al); fflush() }
+    l = $0
+    if (index(l, "member=SetCANMicomRecv") > 0){ nx = 1; tp = 0; tx = 0
+      snd = substr(l, index(l, "sender=") + 7); sp = index(snd, " "); if (sp > 0) snd = substr(snd, 1, sp - 1)
+      bf = "/tmp/.ndg_cantx_bus/" snd; if ((getline junk < bf) >= 0) nx = 2; close(bf) }
+    else if (index(l, "member=SetCANTPMicomRecv") > 0){ nx = 0; tp = 1; tx = 0; tpo = 0
+      snd = substr(l, index(l, "sender=") + 7); sp = index(snd, " "); if (sp > 0) snd = substr(snd, 1, sp - 1)
+      bf = "/tmp/.ndg_cantx_bus/" snd; if ((getline junk < bf) >= 0) tpo = 1; close(bf) }
+    else if (l ~ /^(method |signal |error )/){ nx = 0; tp = 0; tx = 0 }
+    else if (l ~ /[0-9a-f][0-9a-f] [0-9a-f][0-9a-f] [0-9a-f][0-9a-f]/){
+      if (tx == 1) l = "      (text hidden)"
+      else if (tp == 1){ tp = 0
+        if (tpo == 0 && $3 == "51" && (($1 == "04" && $2 == "e1") || ($1 == "06" && $2 == "80"))){   # lane strips (2D 0x4E1,
+          f = "/tmp/.ndg_hu_" $2; print $4 " " $5 " " $6 " " $7 " " $8 " " $9 " " $10 " " $11 " " snd " " up > f; close(f) }   # 3DH 0x680)
+        if (ENVIRON["NDG_HR"] != "1" && (($1 == "04" && $2 == "9b") || ($1 == "06" && $2 == "e7"))){
+          k = $1 " " $2 " " $3 " " $4; if ($4 == "f4") k = k " " $5
+          l = "      " k " (text hidden; LOG_RAW=1 keeps it)"; tx = 1 } }
+      else if (nx != 0){
+        if ($3 == "08" && (($1 == "01" && ($2 == "15" || $2 == "23" || $2 == "e7")) || ($1 == "02" && $2 == "27") || ($1 == "00" && $2 == "c7") ||
+            ($1 == "04" && ($2 == "cc" || $2 == "e8")) || ($1 == "06" && $2 == "40"))){
+          v = $4 " " $5 " " $6 " " $7 " " $8 " " $9 " " $10 " " $11 " " snd " " up
+          if (nx == 1){ f = "/tmp/.ndg_hu_" $2; print v > f; close(f) }
+          else if ($2 == "15"){ f = "/tmp/.ndg_hu_self"; print v > f; close(f) } }
+        nx = 0 } }
+    else if (tx == 1){ if (index(l, "]") > 0) tx = 0; else l = "      (text hidden)" }
+    print up " " l }' >> "$OUT/hu_can_tx.log" ) </dev/null &
 ( : > "$OUT/hu_can_tx.senders"
   while grep -q " $STICK_MNT " /proc/mounts 2>/dev/null; do
     for u in $(grep -o 'sender=:[0-9.]*' "$OUT/hu_can_tx.log" 2>/dev/null | sort -u | cut -d= -f2); do
@@ -538,30 +688,14 @@ set --; for m in $NDG_DBM; do set -- "$@" "type='method_call',interface='com.lge
     done; sleep 30; done ) </dev/null >/dev/null 2>&1 &
 echo "HU CAN-TX capture (listen-only eavesdrop on $NDG_DBM) -> $OUT/hu_can_tx.log (+ .senders); audio channel calls -> $OUT/hu_audio.log" >>"$L"; stamp "HU CAN-TX eavesdrop started"
 fi
-# <<< mod:can-explorer
+
 
 # >>> mod:ssh
-
-# PRIVATE CONFIG: the maintainer's home Wi-Fi networks, LAN addresses and SSH key live ONLY in <stick>/ndg-private.conf
-# (template: tooling/private/ndg-private.conf; never copied by any build). KEY=value lines, read with sed, NEVER sourced.
-PRIV="$HERE/ndg-private.conf"
-pv(){ sed -n "s/^$1=//p" "$PRIV" 2>/dev/null | head -n 1 | tr -d '"\\\r'; }
-SSID0=$(pv WIFI0_SSID); PSK0=$(pv WIFI0_PSK); IP0=$(pv WIFI0_IP); GW0=$(pv WIFI0_GW)        # preferred AP, fixed address
-SSID=$(pv WIFI1_SSID);  PSK=$(pv WIFI1_PSK);  IP1=$(pv WIFI1_IP); GW=$(pv WIFI1_GW)          # home AP direct, fixed address
-SSID2=$(pv WIFI2_SSID); PSK2=$(pv WIFI2_PSK)                                                 # phone hotspot (DHCP / probe)
-IP="${IP1%/*}"; CIDR="${IP1#*/}"; [ "$CIDR" = "$IP1" ] && CIDR=24
-HOME_PEERS=$(pv HOME_PEERS)                                    # egress + ping allowed to these when on the home subnet
-STATIC_IP=$(pv STATIC_IP); STATIC_GW=$(pv STATIC_GW)           # unknown SSID -> this address
-PUBKEY=$(pv SSH_PUBKEY)
-EGRESS=$(pv EGRESS); [ "$EGRESS" = OPEN ] || EGRESS=LOCKED     # LOCKED = egress only to allowed peers ; OPEN = full internet
-FREQ24="freq_list=2412 2417 2422 2427 2432 2437 2442 2447 2452 2457 2462"   # force 2.4GHz (bcmdhd sticks SCANNING on 5GHz)
-UIDFILE_GUESS="/rw_data/app_data/common/ccu_uid.dat"   # getUIDFromFile() target; the kill-switch un-shadows it if bound
-mkdir -p "$W/home/.ssh"
-for b in dropbear dropbearkey; do cp "$BIN/$b" "$W/$b" 2>/dev/null && chmod 0755 "$W/$b"; done
-# >>> mod:pcap
-cp "$BIN/tcpdump" "$W/tcpdump" 2>/dev/null && chmod 0755 "$W/tcpdump"
-# <<< mod:pcap
-echo "private config: $([ -f "$PRIV" ] && echo "present ($(grep -c '^[A-Z]' "$PRIV") keys)" || echo "ABSENT -> home Wi-Fi/SSH skipped") ; dropbear=$([ -x "$W/dropbear" ] && echo ok || echo MISSING)" >>"$L"
+# HOME WI-FI + SSH (module ssh): modules/ssh/_home_wifi.sh, sourced so it runs exactly here, in this shell (same log, same
+# variables). hw_conf reads <stick>/ndg-private.conf (the maintainer's networks, LAN addresses and SSH key; never in a
+# build) and stages dropbear; section 2 below calls hw_up. The Wi-Fi switch / second link run the same file on demand.
+# (ash: a failed `.` would end payload.sh, so only with the file there; without it the networks stay empty = section skipped)
+[ -f "$CODE/modules/ssh/_home_wifi.sh" ] && { NDG_HW_LIB=1; . "$CODE/modules/ssh/_home_wifi.sh"; NDG_HW_LIB=0; hw_conf; }
 # <<< mod:ssh
 
 # ---- single instance for the REST (the slow sections below). A stick replug starts a 2nd payload.sh while the 1st is
@@ -574,278 +708,35 @@ if [ -n "$OLD" ] && [ "$OLD" != $$ ] && [ -d "/proc/$OLD" ] && tr '\0' ' ' <"/pr
 fi
 echo $$ > "$PIDF"
 
-# >>> mod:recon
 # ============================================================ 1. FAST RECON
 sec "PROVISIONING (can the car even flush to Hyundai?)"
+# PRIVACY: presence + size only. The activation code, the provisioning files and provision.db are credentials / per-car
+# data: never dumped, never copied to the stick (not even with LOG_RAW=1). Owner-only recon: tooling/private/.
 for f in /app/data/TmsVcrmApp/sysLogStatus.dat /app/data/TmsVcrmApp/errLogStatus.dat \
          /rw_data/app_data/provisionFlag.txt /rw_data/app_data/provisionInformation.dat \
          /rw_data/app_data/provisionInformation.dat.bak /rw_data/app_data/provisionTable.dat \
-         /rw_data/app_data/provActivationCode.dat; do
-  [ -e "$f" ] && { echo "--- $f ($(wc -c <"$f" 2>/dev/null)B) ---" >>"$L"; od -An -c "$f" 2>/dev/null | head -6 >>"$L"; cp -a "$f" "$OUT/" 2>/dev/null; }
+         /rw_data/app_data/provActivationCode.dat /rw_data/app_data/provision.db; do
+  [ -e "$f" ] && echo "  present: $f ($(wc -c <"$f" 2>/dev/null) B; content not logged)" >>"$L" || echo "  absent:  $f" >>"$L"
 done
-ls -la /app/data/TmsVcrmApp/ >>"$L" 2>&1
-[ -e /rw_data/app_data/provision.db ] && cp -a /rw_data/app_data/provision.db "$OUT/" 2>/dev/null
 
-# <<< mod:recon
 
-# >>> mod:ssh
 sec "SMACK + IPTABLES state (vendor rules saved; we will NOT flush)"
 echo "onlycap=[$(cat /sys/fs/smackfs/onlycap 2>/dev/null)] attr=[$(cat /proc/self/attr/current 2>/dev/null)]" >>"$L"
 iptables-save > "$OUT/iptables.before" 2>>"$L" && echo "vendor iptables saved ($(wc -l <"$OUT/iptables.before") lines)" >>"$L"
 
+# >>> mod:ssh
 # ============================================================ 2. WIFI (driver + free the vendor supplicant)
 # : with AA_WIRELESS_AUTO=1 the AA hotspot owns wlan0 for this plug. Start it NOW (was: at the very end, ~3 min
 # after plug) and skip the home-Wi-Fi/SSH section entirely (it pkills wpa_supplicant and re-assigns wlan0 = would kill the
 # AP). 76 keeps one instance only; the menu and 76 have their own unplug teardown.
 # : SSH never starts by default: it needs DEBUG_TOOLS=1 AND SSH_AUTO=1 (NDG Settings / Wi-Fi page) + ndg-private.conf.
-if [ "$AAEARLY" = 1 ] || [ "$SUBRUN" = 1 ] || [ "$WIFI_HW" = 0 ] || [ -z "$SSID0$SSID$SSID2" ] || ! dbg || [ "$(setv SSH_AUTO)" != 1 ]; then
-  sec "WIFI: home Wi-Fi + SSH SKIPPED this run ($( [ "$SUBRUN" = 1 ] && echo "recon-only run" || { [ "$WIFI_HW" = 0 ] && echo "no Wi-Fi chip on this head unit (pcb_version ${_pcb:-?})"; } || { [ "$AAEARLY" = 1 ] && echo "AA_WIRELESS_AUTO=1: the Android Auto hotspot owns wlan0"; } || { ! dbg && echo "developer tools off"; } || { [ "$(setv SSH_AUTO)" != 1 ] && echo "SSH_AUTO=0 (off by default)"; } || echo "no networks in ndg-private.conf"))"
+if [ "$AAEARLY" = 1 ] || [ "$CP_EARLY" = 1 ] || [ "$SUBRUN" = 1 ] || [ "$WIFI_HW" = 0 ] || [ -z "$SSID0$SSID$SSID2" ] || ! dbg || [ "$(setv SSH_AUTO)" != 1 ]; then
+  sec "WIFI: home Wi-Fi + SSH SKIPPED this run ($( [ "$SUBRUN" = 1 ] && echo "recon-only run" || { [ "$WIFI_HW" = 0 ] && echo "no Wi-Fi chip on this head unit (pcb_version ${_pcb:-?})"; } || { { [ "$AAEARLY" = 1 ] || [ "$CP_EARLY" = 1 ]; } && echo "wireless projection owns wlan0"; } || { ! dbg && echo "developer tools off"; } || { [ "$(setv SSH_AUTO)" != 1 ] && echo "SSH_AUTO=0 (off by default)"; } || echo "no networks in ndg-private.conf"))"
 else
-sec "WIFI radio + modules + interface"
-grep -qi cfg80211 /proc/modules 2>/dev/null || run 10 modprobe cfg80211
-grep -qi bcmdhd   /proc/modules 2>/dev/null || run 15 modprobe bcmdhd    # the actual Broadcom chip driver
-run 8 systemctl mask --runtime supplicantmanager.path supplicantmanager.service
-pkill wpa_supplicant 2>/dev/null; sleep 1
-for r in /sys/class/rfkill/rfkill*; do [ -e "$r/type" ] && grep -qi wlan "$r/type" 2>/dev/null && echo 0 > "$r/soft" 2>/dev/null; done
-WIFI=""; i=0
-while [ $i -lt 15 ]; do
-  for n in /sys/class/net/*; do d=$(basename "$n"); { [ -e "$n/wireless" ] || [ -e "$n/phy80211" ]; } && { WIFI="$d"; break; }; done
-  [ -n "$WIFI" ] && break; sleep 1; i=$((i+1))
-done
-echo "wifi interface = ${WIFI:-NONE} (after bcmdhd; waited ${i}s)" >>"$L"
-
-if [ -n "$WIFI" ]; then
-  # ---- custom-chain firewall: clean, non-persistent, removed wholesale on teardown ----
-  iptables -N NETDIAG_OUT 2>/dev/null; iptables -F NETDIAG_OUT
-  iptables -N NETDIAG_IN  2>/dev/null; iptables -F NETDIAG_IN
-  iptables -I OUTPUT 1 -o "$WIFI" -j NETDIAG_OUT
-  iptables -I INPUT  1 -i "$WIFI" -j NETDIAG_IN
-  # lockdown active DURING association (DHCP + established BOTH ways so connman can actually lease; nothing else phones home)
-  iptables -A NETDIAG_OUT -m state --state ESTABLISHED,RELATED -j ACCEPT
-  iptables -A NETDIAG_OUT -p udp --dport 67:68 -j ACCEPT              # DHCP request out
-# >>> mod:pcap
-  # NFLOG only -> goes to OUR tcpdump/pcap on the USB; deliberately NO -j LOG (that writes to the
-  # kernel ring buffer / dmesg, which could land in the car's diagnostic log tier). Nothing to car logs.
-  iptables -A NETDIAG_OUT -j NFLOG --nflog-group 5 --nflog-prefix WLANDIAG
-# <<< mod:pcap
-  [ "$EGRESS" = "LOCKED" ] && iptables -A NETDIAG_OUT -j DROP
-  # INBOUND: the vendor default INPUT policy is DROP, so the DHCP reply + established return
-  # traffic get eaten unless we accept them here (this is why the last run got carrier but NO IPv4).
-  iptables -A NETDIAG_IN -p udp --sport 67 --dport 68 -j ACCEPT      # DHCP offer/ack in
-  iptables -A NETDIAG_IN -m state --state ESTABLISHED,RELATED -j ACCEPT
-  iptables -A NETDIAG_IN -p tcp --dport 22 -j ACCEPT                 # SSH in from ANY source on WLAN (no IP filter) - dropbear is pubkey-only anyway
-  iptables -A NETDIAG_IN -p icmp --icmp-type echo-request -j ACCEPT  # respond to pings from ANY source (discovery)
-  echo "firewall chains armed on $WIFI (SSH :22 + ping open to all; egress LOCKED)" >>"$L"
-
-  TCPDUMP_PID=""; TCPDUMP2_PID=""
-# >>> mod:pcap
-  sec "TCPDUMP -> USB (allowed flows + BLOCKED phone-home attempts)"
-  # NOT the wireless-AA session: on-car its video (tcp 5288) made this pcap 945 MB in 48 min. Also skip the
-  # AA hotspot subnet and cap each packet at 256 B (headers are what the phone-home check needs).
-  if [ -x "$W/tcpdump" ]; then
-  "$W/tcpdump" -i "$WIFI" -n -U -s 256 -w "$OUT/wlan_capture.pcap" "not port 22 and not port 5288 and not net 10.10.0.0/24" >>"$L" 2>&1 &
-  TCPDUMP_PID=$!
-  "$W/tcpdump" -i nflog:5 -n -U -s 0 -w "$OUT/blocked_attempts.pcap" >>"$L" 2>&1 &
-  TCPDUMP2_PID=$!
-  echo "tcpdump pids: wlan=$TCPDUMP_PID nflog=$TCPDUMP2_PID" >>"$L"
-  fi
-# <<< mod:pcap
-
-  run 5 ip link set "$WIFI" up
-  pkill wpa_supplicant 2>/dev/null; sleep 1
-  { printf 'ctrl_interface=%s/wpa_ctrl\nupdate_config=0\n' "$W"
-    [ -n "$SSID0" ] && printf 'network={\n\tssid="%s"\n\tpsk="%s"\n\tpriority=20\n\t%s\n}\n' "$SSID0" "$PSK0" "$FREQ24"
-    [ -n "$SSID" ]  && printf 'network={\n\tssid="%s"\n\tpsk="%s"\n\tpriority=10\n\t%s\n}\n' "$SSID"  "$PSK"  "$FREQ24"
-    [ -n "$SSID2" ] && printf 'network={\n\tssid="%s"\n\tpsk="%s"\n\tpriority=1\n\t%s\n}\n'  "$SSID2" "$PSK2" "$FREQ24"
-  } > "$W/wpa.conf"; chmod 600 "$W/wpa.conf"
-  run 10 wpa_supplicant -B -i "$WIFI" -c "$W/wpa.conf"
-
-  sec "WLAN scan (weak-vs-absent for '$SSID') — iw-based, independent of wpa_supplicant ctrl socket"
-  # NOTE: last run's wpa_cli could NOT reach the ctrl socket (wlan0 ctrl='N/A'), so its empty scan
-  # was OUR TOOL failing, not proof the AP is absent. iw reads the radio directly via nl80211.
-  HAVE_IW=no; command -v iw >/dev/null 2>&1 && HAVE_IW=yes
-  WCTL="$W/wpa_ctrl"
-  echo "-- visible APs (signal dBm: >-67 strong, -70..-80 usable, <-80 too weak) --" >>"$L"
-  if [ "$HAVE_IW" = yes ]; then
-    T 12 iw dev "$WIFI" scan 2>/dev/null | awk '
-      /^BSS /{b=$2}
-      /[ \t]signal:/{s=$2}
-      /[ \t]SSID:/{sub(/^[ \t]*SSID: /,""); printf "   %-8s dBm  %-20s  %s\n", s, b, "\""$0"\""}' >>"$L" || true
-    echo "-- '$SSID' seen? --" >>"$L"
-    T 12 iw dev "$WIFI" scan 2>/dev/null | grep -F "SSID: $SSID" >>"$L" || echo "   '$SSID' NOT in iw scan from where the car is parked" >>"$L"
-  else
-    echo "   (iw absent; falling back to wpa_cli -p $WCTL)" >>"$L"
-    sleep 6; T 6 wpa_cli -p "$WCTL" -i "$WIFI" scan >/dev/null 2>&1; sleep 6
-    T 6 wpa_cli -p "$WCTL" -i "$WIFI" scan_results 2>/dev/null >>"$L"
-    T 6 wpa_cli -p "$WCTL" -i "$WIFI" scan_results 2>/dev/null | grep -F "$SSID" >>"$L" || echo "   '$SSID' NOT in wpa_cli scan" >>"$L"
-  fi
-
-  sec "WLAN associate — wait for carrier, then ACTIVELY DHCP (udhcpc); connman won't lease an assoc it didn't make"
-  PEERS=""; CARIP=""; CGW=""; MASK=24; CUR=""; DHCPIP=""
-  # 1) wait for the radio to actually associate (iw link is socket-independent)
-  i=0
-  while [ $i -lt 45 ]; do
-    if [ "$HAVE_IW" = yes ]; then T 4 iw dev "$WIFI" link 2>/dev/null | grep -q "Connected to" && break
-    else T 3 wpa_cli -p "$WCTL" -i "$WIFI" status 2>/dev/null | grep -q "wpa_state=COMPLETED" && break; fi
-    sleep 1; i=$((i+1))
-  done
-  if [ "$HAVE_IW" = yes ]; then CUR=$(T 4 iw dev "$WIFI" link 2>/dev/null | sed -n 's/^[ \t]*SSID: //p' | head -1)
-  else CUR=$(T 3 wpa_cli -p "$WCTL" -i "$WIFI" status 2>/dev/null | sed -n 's/^ssid=//p' | head -1); fi
-  echo "after ${i}s: associated SSID=[$CUR]" >>"$L"; [ "$HAVE_IW" = yes ] && T 4 iw dev "$WIFI" link >>"$L" 2>&1
-  # FAST PATH: static IP PER-NETWORK (busybox has no udhcpc). Pick by which SSID we actually joined (addresses from
-  # ndg-private.conf: WIFI0_IP/GW for the preferred AP, WIFI1_IP/GW for home direct, STATIC_IP/GW for anything else).
-  SIP=""; SGW=""
-  case "$CUR" in
-    "$SSID0") SIP="$IP0";            SGW="$GW0";          MODE=esp ;;      # preferred AP (repeater)
-    "$SSID")  SIP="$IP/$CIDR";       SGW="$GW";           MODE=home ;;     # home direct
-    "$SSID2") SIP="";                SGW="";              MODE=hotspot ;;  # phone hotspot -> DHCP/probe below
-    *)        SIP="$STATIC_IP";      SGW="$STATIC_GW";    MODE=static ;;   # unknown -> configured default
-  esac
-  if [ -n "$CUR" ] && [ -n "$SIP" ] && [ -n "$SGW" ]; then
-    ip addr flush dev "$WIFI" 2>/dev/null; run 5 ip addr add "$SIP" dev "$WIFI"; run 5 ip route add default via "$SGW" dev "$WIFI"
-    CARIP="${SIP%/*}"; MASK="${SIP#*/}"; CGW="$SGW"
-    PEERS="$(echo "$CARIP" | cut -d. -f1-3).0/$MASK"
-    echo "static ip=$SIP gw=$SGW mode=$MODE peers=$PEERS" >>"$L"
-  fi
-  # 2) else actively request a DHCP lease ourselves (works for ANY subnet the AP hands out - no guessing)
-  if [ -n "$CUR" ] && [ -z "$CARIP" ]; then
-    cat > "$W/udhcpc.script" <<'EOS'
-#!/bin/sh
-case "$1" in
-  bound|renew)
-    ip addr flush dev "$interface" 2>/dev/null
-    p=24; [ -n "$subnet" ] && { p=0; for o in $(echo "$subnet" | tr . ' '); do case $o in 255)p=$((p+8));;254)p=$((p+7));;252)p=$((p+6));;248)p=$((p+5));;240)p=$((p+4));;224)p=$((p+3));;192)p=$((p+2));;128)p=$((p+1));;esac; done; }
-    ip addr add "$ip/$p" dev "$interface" 2>/dev/null || ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" 2>/dev/null
-    [ -n "$router" ] && ip route add default via "$router" dev "$interface" 2>/dev/null
-    ;;
-esac
-EOS
-    chmod +x "$W/udhcpc.script"
-    DHC=""; command -v udhcpc >/dev/null 2>&1 && DHC="udhcpc"
-    [ -z "$DHC" ] && command -v busybox >/dev/null 2>&1 && DHC="busybox udhcpc"
-    if [ -n "$DHC" ]; then
-      echo "DHCP client: $DHC" >>"$L"
-      T 30 $DHC -i "$WIFI" -s "$W/udhcpc.script" -t 8 -T 2 -A 2 -n -q -f >>"$L" 2>&1
-    else echo "no udhcpc/busybox DHCP client present -> static fallback" >>"$L"; fi
-  fi
-  DHCPIP=$(ip -4 addr show "$WIFI" 2>/dev/null | sed -n 's#.*inet \([0-9.]*/[0-9]*\).*#\1#p' | head -1)
-  echo "post-DHCP ip=[${DHCPIP:-none}]" >>"$L"
-
-  # ---- choose IP: forced static already set? skip. else prefer DHCP lease; else static fallback by SSID ----
-  if [ -n "$CARIP" ]; then echo "ip already set: $CARIP ($MODE)" >>"$L"
-  elif [ -n "$DHCPIP" ]; then
-    CARIP="${DHCPIP%/*}"; MASK="${DHCPIP#*/}"; CGW=$(ip route 2>/dev/null | grep "^default" | grep "$WIFI" | sed -n 's/.* via \([0-9.]*\).*/\1/p' | head -1)   # not awk -v (crashes on the car)
-    SUB=$(echo "$CARIP" | cut -d. -f1-3)
-    if [ -n "$IP" ] && [ "$SUB" = "$(echo "$IP" | cut -d. -f1-3)" ]; then MODE=home; PEERS="$HOME_PEERS"
-    else MODE="dhcp:$SUB.x"; PEERS="$SUB.0/$MASK"; fi
-    echo "using DHCP lease ip=$CARIP/$MASK gw=${CGW:-?} mode=$MODE peers=$PEERS" >>"$L"
-  elif [ "$CUR" = "$SSID" ]; then
-    MODE=home; CARIP="$IP"; MASK="$CIDR"; CGW="$GW"; PEERS="$HOME_PEERS"
-    ip addr flush dev "$WIFI" 2>/dev/null; run 5 ip addr add "$CARIP/$MASK" dev "$WIFI"; run 5 ip route add default via "$CGW" dev "$WIFI"
-    echo "no DHCP; static home ip=$CARIP" >>"$L"
-  elif [ "$CUR" = "$SSID2" ]; then
-    MODE=hotspot
-    for cand in "192.168.2.251 24 192.168.2.1" "10.240.8.251 24 10.240.8.1" "192.168.43.251 24 192.168.43.1" "172.20.10.12 28 172.20.10.1"; do
-      set -- $cand; ip addr flush dev "$WIFI" 2>/dev/null; ip addr add "$1/$2" dev "$WIFI" 2>/dev/null
-      if T 4 ping -c1 -W2 "$3" >/dev/null 2>&1; then CARIP="$1"; MASK="$2"; CGW="$3"; break; fi
-    done
-    [ -z "$CARIP" ] && ip addr flush dev "$WIFI" 2>/dev/null   # don't leave a stale guessed IP on the iface
-    [ -n "$CGW" ] && run 5 ip route add default via "$CGW" dev "$WIFI"
-    PEERS="$(echo "${CARIP:-10.240.8.251}" | cut -d. -f1-3).0/$MASK"
-    echo "no DHCP; hotspot static ip=${CARIP:-none}" >>"$L"
-  else
-    echo "NO IPv4 and SSID unknown after ${i}s — see scan above for whether '$SSID' is even visible. carrier flags:" >>"$L"
-    ip link show "$WIFI" | sed -n 's/.*<\(.*\)>.*/   \1/p' >>"$L"
-  fi
-  echo "MODE=${MODE:-none} CARIP=${CARIP:-none} gw=${CGW:-none} peers=$PEERS" >>"$L"; T 3 ip addr show "$WIFI" >>"$L" 2>&1
-
-  # ---- dropbear comes up whenever we have ANY IP; peer rules just add egress+icmp (SSH :22 is already open to all) ----
-  if [ -n "$CARIP" ] && [ -n "$PUBKEY" ]; then
-    for p in $PEERS; do
-      iptables -I NETDIAG_OUT 1 -d "$p" -j ACCEPT    # let the car reach peers (SSH replies already go via ESTABLISHED)
-      iptables -I NETDIAG_IN  1 -p icmp -s "$p" -j ACCEPT
-    done
-    echo "firewall: inbound :22 open to ALL on $WIFI; egress=$EGRESS; peers(egress+icmp)=${PEERS:-none}" >>"$L"
-
-    sec "SSH (dropbear v2026.94, PATCHED to skip the authorized_keys perm check -> -D on our own /tmp key dir just works)"
-    # Our dropbear build neuters checkpubkeyperms(), so -D accepts our key regardless of the key dir's
-    # parent perms (the car has NO clean-parent tmpfs). We write the key only to our own tmpfs; no change
-    # to the car's fs, passwd, or home. KEYDIR/MNT/HOMEBOUND/PWEDIT left empty (teardown no-ops on them).
-    KEYDIR=""; MNT=""; HOMEBOUND=""; PWEDIT=""
-    echo "$PUBKEY" > "$W/home/.ssh/authorized_keys"; chmod 700 "$W/home" "$W/home/.ssh"; chmod 600 "$W/home/.ssh/authorized_keys"; chown -R 0:0 "$W/home" 2>/dev/null
-    run 10 "$W/dropbearkey" -t ed25519 -f "$W/hostkey"
-    # --- SSH RECON: log what is actually serving :22 + why root auth might fail ---
-    echo "-- SSH recon: existing dropbear/sshd procs, :22 listeners, root shell --" >>"$L"
-    for dp in $(pidof dropbear sshd 2>/dev/null); do echo "  proc pid=$dp exe=$(readlink /proc/$dp/exe 2>/dev/null) cmd=$(tr '\0' ' ' </proc/$dp/cmdline 2>/dev/null)" >>"$L"; done
-    { command -v ss >/dev/null 2>&1 && ss -lntp 2>/dev/null | grep ':22 '; } >>"$L" 2>&1
-    # SSH-TRANSPORT recon: a wireless-AA run seizes wlan0, yet SSH survived on-car => the live
-    # SSH session is NOT on wlan0 (out-of-band: USB-gadget NCM/serial, wired, or the ESP path). Log the
-    # ESTABLISHED :22 peer + the interfaces so we can SEE which link carries it (and stop guessing).
-    echo "  ESTABLISHED :22 (your live SSH session's transport):" >>"$L"
-    { command -v ss >/dev/null 2>&1 && ss -tnp 2>/dev/null | grep ':22 ' | grep -iE 'estab' || netstat -tnp 2>/dev/null | grep ':22 ' | grep -iE 'estab'; } >>"$L" 2>&1
-    echo "  interfaces w/ IPv4 (which one holds the :22 peer's subnet = your SSH link):" >>"$L"; ip -4 -br addr 2>/dev/null >>"$L"
-    PW=$(readlink -f /etc/passwd 2>/dev/null); [ -z "$PW" ] && PW=/etc/passwd
-    RSHELL=$(grep '^root:' "$PW" 2>/dev/null | cut -d: -f7)
-    echo "  /etc/passwd->$PW ; root shell=$RSHELL ; /etc/shells=$([ -f /etc/shells ] && echo "present{$(tr '\n' ',' </etc/shells 2>/dev/null)}" || echo ABSENT)" >>"$L"
-    # --- FIX 'User root has invalid shell, rejected'. When /etc/shells EXISTS, dropbear accepts ONLY shells
-    #     LISTED IN IT (so our earlier /bin/sh still failed — /bin/sh wasn't listed). So set root's shell to a
-    #     shell that IS in /etc/shells. /etc/passwd->/tmp/passwd (tmpfs) => RAM-only, reverts on reboot. ---
-    VALIDSH=$(grep -m1 -E '^/[^#]*sh$' /etc/shells 2>/dev/null); [ -z "$VALIDSH" ] && VALIDSH=$(grep -m1 -E '^/' /etc/shells 2>/dev/null); [ -z "$VALIDSH" ] && VALIDSH=/bin/sh
-    if [ "$RSHELL" != "$VALIDSH" ] && grep -q '^root:' "$PW" 2>/dev/null && [ -w "$PW" ]; then
-      cp "$PW" /tmp/.ndg_passwd.bak 2>/dev/null
-      sed -i "s#^\(root\(:[^:]*\)\{5\}:\)[^:]*#\1$VALIDSH#" "$PW"
-      echo "  FIXED root shell: $RSHELL -> $(grep '^root:' "$PW"|cut -d: -f7) (a shell from /etc/shells; dropbear accepts; RAM-only)" >>"$L"
-    elif [ ! -w "$PW" ]; then echo "  WARN: $PW not writable; cannot fix shell" >>"$L"; fi
-    # belt+braces: if we fell back to /bin/sh and it's not listed, add it to /etc/shells (writable or tmpfs-bind)
-    if [ "$VALIDSH" = /bin/sh ] && [ -f /etc/shells ] && ! grep -qx /bin/sh /etc/shells 2>/dev/null; then
-      if [ -w /etc/shells ]; then echo /bin/sh >> /etc/shells; echo "  added /bin/sh to /etc/shells (writable)" >>"$L"
-      else cp /etc/shells /tmp/.ndg_shells 2>/dev/null; echo /bin/sh >> /tmp/.ndg_shells; mount --bind /tmp/.ndg_shells /etc/shells 2>/dev/null && echo "  bind-mounted /etc/shells (+/bin/sh) tmpfs" >>"$L"; fi
-    fi
-    # CRITICAL: kill any STALE dropbear already holding :22 (e.g. a previous plug that used -t two-factor).
-    # Otherwise our new single-auth dropbear can't bind, the client hits the old 2FA listener, and auth
-    # ends in SSH_AUTH_PARTIAL / "extra auth required" / a root-password prompt. We pass NO -t here.
-    for dp in $(pidof dropbear 2>/dev/null); do kill "$dp" 2>/dev/null; done
-    command -v fuser >/dev/null 2>&1 && fuser -k 22/tcp >/dev/null 2>&1
-    sleep 1
-    "$W/dropbear" -D "$W/home/.ssh" -r "$W/hostkey" -p 0.0.0.0:22 -E -P "$W/ssh.pid" >>"$L" 2>&1 &
-    sleep 1
-    DBPIDS=$(pidof dropbear 2>/dev/null)
-    if grep -qiE 'address already in use|error binding|Early exit' "$L" 2>/dev/null; then echo "WARN: dropbear bind FAILED (stale listener on :22?) — pids=$DBPIDS" >>"$L"; fi
-    echo "dropbear up on $CARIP:22 ($MODE) pid(s)=$DBPIDS; key via -D; NO -t (single-factor pubkey)" >>"$L"
-  fi
-
-  # ---- STICK PULLED (no longer a kill switch): only the captures that write to the stick stop. SSH / Wi-Fi keep
-  # running; "Revert features" or a reboot without the stick end them. The old teardown below is kept for reference, unused.
-  ( while grep -q " $STICK_MNT " /proc/mounts 2>/dev/null; do sleep 2; done
-    kill $TCPDUMP_PID $TCPDUMP2_PID 2>/dev/null
-    for p in /proc/[0-9]*; do c=$(tr '\0' ' ' <"$p/cmdline" 2>/dev/null); case "$c" in *"$W/tcp"dump*) kill "${p#/proc/}" 2>/dev/null;; esac; done
-    exit 0
-    sync 2>/dev/null; kill $TCPDUMP_PID $TCPDUMP2_PID "$SYNCPID" 2>/dev/null
-    [ -f "$W/ssh.pid" ] && kill "$(cat "$W/ssh.pid" 2>/dev/null)" 2>/dev/null
-    for p in /proc/[0-9]*; do c=$(tr '\0' ' ' <"$p/cmdline" 2>/dev/null); case "$c" in *"$W/dropbear"*|*"$W/tcp"dump*|*wpa_supplicant*) kill "${p#/proc/}" 2>/dev/null;; esac; done
-    [ -n "$CARIP" ] && { ip addr del "$CARIP/$MASK" dev "$WIFI" 2>/dev/null; }
-    wpa_cli -i "$WIFI" terminate 2>/dev/null
-    iptables -D OUTPUT -o "$WIFI" -j NETDIAG_OUT 2>/dev/null; iptables -D INPUT -i "$WIFI" -j NETDIAG_IN 2>/dev/null
-    iptables -F NETDIAG_OUT 2>/dev/null; iptables -X NETDIAG_OUT 2>/dev/null
-    iptables -F NETDIAG_IN 2>/dev/null; iptables -X NETDIAG_IN 2>/dev/null
-    [ -n "$KEYDIR" ] && rm -rf "$KEYDIR" 2>/dev/null   # remove the tmpfs key dir (-D)
-    [ -n "$MNT" ] && { umount "$MNT" 2>/dev/null; rm -rf "$MNT" 2>/dev/null; }   # our fresh -D tmpfs
-    [ -n "$HOMEBOUND" ] && umount "$HOMEBOUND" 2>/dev/null   # un-bind root home (fallback)
-    [ -n "$PWEDIT" ] && [ -f "$W/passwd.bak" ] && cat "$W/passwd.bak" >"$PWEDIT" 2>/dev/null   # restore root's original pw_dir
-    killp $KILLP ndg_canrx
-    [ -n "$UIDFILE_GUESS" ] && umount "$UIDFILE_GUESS" 2>/dev/null   # un-shadow the getUIDFromFile path
-    [ -f /tmp/.ndg_menu.state ] && { while read -r m; do [ -n "$m" ] && { umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null; }; done < /tmp/.ndg_menu.state; rm -f /tmp/.ndg_menu.state; }   # unmount our tap tmpfs etc.
-    systemctl unmask --runtime supplicantmanager.path supplicantmanager.service 2>/dev/null
-    systemctl start supplicantmanager.path 2>/dev/null ) &
-  echo "unplug watcher pid=$! (stick pulled => packet captures stop; SSH / Wi-Fi keep running)" >>"$L"
-  stamp "home Wi-Fi + SSH done (watchdog armed)"
-else
-  echo "NO WIFI INTERFACE even after bcmdhd — skipping net; continuing read-only recon" >>"$L"
-fi
+  hw_up
 fi   # AAEARLY
 # <<< mod:ssh
 
-# >>> mod:recon
 # ---- HEAVY RECON (sections 6-8): no longer on the boot path (~90 s of blocking probes delayed everything).
 # Runs with RECON_AUTO=1 in ndg-settings.conf, or on demand: tap 69 "Full recon" (recon-only run, own logs/<ts>_recon folder).
 # find the app/session D-Bus address (CryptoService, appphev, vbtd live there). /tmp/session_appmgr*
@@ -890,16 +781,18 @@ echo "-- the DESTRUCTIVE switch (rmmod g_iap2 + extcon flip) is NOT run here; do
 # ============================================================ 6b. MICOM / CRASH FORENSICS (did anything crash ~ the key-fob glitch?)
 sec "MICOM + CRASH FORENSICS (looking for a crash/reset/activity-gap that could explain the key dropout)"
 MD="$OUT/forensics"; mkdir -p "$MD"
-cp -a /log_data/micommanager_userspace "$MD/micommanager_userspace" 2>/dev/null
+# PRIVACY: the car's text logs are copied THROUGH the filter (ndg_scrub_tree); process core dumps hold whole process
+# memory (keys, tokens, names) and are only listed, copied with LOG_RAW=1 alone.
+ndg_scrub_tree /log_data/micommanager_userspace "$MD/micommanager_userspace"
 echo "-- process crash cores (/var/core, /rw_data/var/core) with times --" >>"$L"
 ls -lat /var/core /rw_data/var/core 2>/dev/null >>"$L"; ls -lat /var/core/*.gz /rw_data/var/core/*.gz 2>/dev/null | head >>"$L"
-cp -a /rw_data/var/core "$MD/var_core" 2>/dev/null
-cp -a /log_data/MOFManager_backtrace.log "$MD/" 2>/dev/null; cp -a /log_data/backtrace "$MD/backtrace" 2>/dev/null
+if ndg_raw; then cp -a /rw_data/var/core "$MD/var_core" 2>/dev/null; else echo "  (core dumps listed only; LOG_RAW=1 copies them)" >>"$L"; fi
+ndg_scrub_tree /log_data/MOFManager_backtrace.log "$MD/MOFManager_backtrace.log"; ndg_scrub_tree /log_data/backtrace "$MD/backtrace"
 echo "-- ramoops (KERNEL crash/panic; any presence = a kernel oops happened) --" >>"$L"; ls -la /log_data/ramoops /sys/fs/pstore 2>/dev/null >>"$L"
-cp -a /log_data/ramoops "$MD/ramoops" 2>/dev/null
-T 10 dmesg 2>/dev/null > "$MD/dmesg.full"
+ndg_scrub_tree /log_data/ramoops "$MD/ramoops"
+T 10 dmesg 2>/dev/null | ndg_scrub > "$MD/dmesg.full"
 grep -inE "micom|didn.t sent SPI|spi.*(err|timeout|fail)|lge_lcd|reset|watchdog|panic|oops|segfault|BUG:|SMK|smart.?key|immobil|wakeup|went to sleep|resume" "$MD/dmesg.full" 2>/dev/null | tail -150 > "$MD/dmesg.micom_crash.txt"
-ls -t /log_data/kernel/* 2>/dev/null | head -2 | while read f; do cp -a "$f" "$MD/" 2>/dev/null; done
+ls -t /log_data/kernel/* 2>/dev/null | head -2 | while read f; do ndg_scrub_tree "$f" "$MD/$(basename "$f")"; done
 echo "micom/crash forensics -> $MD (review dmesg.micom_crash.txt + core/backtrace times vs the key-fob minutes)" >>"$L"
 
 # ============================================================ 6c. CAN bus inventory (READ-ONLY; socketcan is unconfigured - real buses are MICOM-bridged over SPI)
@@ -935,28 +828,30 @@ echo "introspection (system+session) -> $OUT/introspect.*.txt ; names -> dbus_na
 sec "MICOM live data + app/session bus (PASSIVE; nothing transmitted on CAN)"
 # The APP/SESSION bus (CryptoService, appphev, vbtd, mof...) is separate from --system.
 find_sbus; echo "session bus = ${DBUS_SESSION_BUS_ADDRESS:-NOT FOUND} (src: ${SBUS_SRC:-none})" >>"$L"
-( T 22 dbus-monitor --system "type='signal',interface='com.lge.car.micom.ihu'" "type='signal',interface='com.lge.car.micom.can'" > "$OUT/micom_monitor.txt" 2>&1 ) & MON=$!
+( T 22 dbus-monitor --system "type='signal',interface='com.lge.car.micom.ihu'" "type='signal',interface='com.lge.car.micom.can'" 2>&1 | ndg_scrub > "$OUT/micom_monitor.txt" ) & MON=$!
 # EAVESDROP (still listen-only, nothing sent): MICOM delivers CAN frames to AppHomeScreen as signals ADDRESSED to it
 # (NotifyM/I/BCANEachMsg); the plain monitor above only sees broadcasts -> it saw no power frames. This is
 # where AppHomeScreen's live kW/climate/etc come from; capture the raw frames so we can decode them ourselves.
-( T 25 dbus-monitor --system "type='signal',interface='com.lge.car.micom.can',eavesdrop='true'" "type='method_call',interface='com.lge.car.micom.can',eavesdrop='true'" > "$OUT/micom_can_eavesdrop.txt" 2>&1 ) & MON3=$!
-( T 22 dbus-monitor --session "type='signal',interface='com.lge.hkmc.avn.appfunc.appphev.phevinterface'" > "$OUT/appphev_signals.txt" 2>&1 ) & MON2=$!
+( T 25 dbus-monitor --system "type='signal',interface='com.lge.car.micom.can',eavesdrop='true'" "type='method_call',interface='com.lge.car.micom.can',eavesdrop='true'" 2>&1 | ndg_scrub > "$OUT/micom_can_eavesdrop.txt" ) & MON3=$!
+( T 22 dbus-monitor --session "type='signal',interface='com.lge.hkmc.avn.appfunc.appphev.phevinterface'" 2>&1 | ndg_scrub > "$OUT/appphev_signals.txt" ) & MON2=$!
 # MICOM READ-ONLY queries (approved). micommanager only answers callers whose /proc/<pid>/exe basename is
 # on its allowlist (plain dbus-send -> "Dose not listed in binary_list" -> NoReply). So run them from a real COPY of
 # dbus-send named AppEngineerMode (a symlink would NOT pass). ONLY no-argument Ask* methods, from the car's own
 # introspection; EXCLUDED: all of /Can (AskDTCClearRequest clears fault codes; AskDTCReadRequest; the CAN-request
 # "fire" calls), /Tmu + /Tmc (telematics), and anything taking arguments. Never any Set*/Request*.
+# PRIVACY: the per-unit identity getters (Bluetooth MAC, serial number, car information, UPM / CAS ids) only with LOG_RAW=1
+NDG_IDQ=""; ndg_raw && NDG_IDQ="Ihu:ihu:AskBTMACAddr Ihu:ihu:AskSerialNumber Ihu:ihu:AskEtcCarInformationRead Ihu:ihu:AskSysUpmID Ihu:ihu:AskDMBCASID"
 MQ="$W/mq/AppEngineerMode"; mkdir -p "$W/mq"; cp /usr/bin/dbus-send "$MQ" 2>/dev/null && chmod 755 "$MQ"
 { [ -x "$MQ" ] || echo "!! could not stage dbus-send copy; queries will be refused"
   for q in \
     Ihu:ihu:AskSysVersion Ihu:ihu:AskSysBootinfo Ihu:ihu:AskValetMode Ihu:ihu:AskHDRVersion Ihu:ihu:AskExternalSPDIFAMPVersion \
     Ihu:ihu:AskPartNumberInfo Ihu:ihu:AskLCDSetInfoValue Ihu:ihu:AskNaviOutermostRegion Ihu:ihu:AskLanguageInfoValue \
-    Ihu:ihu:AskSettingInfoValue Ihu:ihu:AskBTMACAddr Ihu:ihu:AskCPUBIOSCountInfo Ihu:ihu:AskTuningVersion \
+    Ihu:ihu:AskSettingInfoValue Ihu:ihu:AskCPUBIOSCountInfo Ihu:ihu:AskTuningVersion \
     Ihu:ihu:AskVolumeTuneKeySwap Ihu:ihu:AskCPUECALLSTATUS Ihu:ihu:AskCameraBrightness Ihu:ihu:AskSocLevel \
-    Ihu:ihu:AskRearMonitorStatus Ihu:ihu:AskSecureMode Ihu:ihu:AskTraceDate Ihu:ihu:AskEtcAdmSettingValue Ihu:ihu:AskDMBCASID \
-    Ihu:ihu:AskSysUpmID Ihu:ihu:AskFactoryModeInfo Ihu:ihu:AskETCEcallStatus Ihu:ihu:AskVehicleTypeAndEnergySource \
-    Ihu:ihu:AskUSMMessageTimeout Ihu:ihu:AskVariantCoding Ihu:ihu:AskHUDAbsentStatus Ihu:ihu:AskSerialNumber \
-    Ihu:ihu:AskEtcCarInformationRead Ihu:ihu:AskDebuggingMode Ihu:ihu:AskMicomCRC Ihu:ihu:AskRxswinInfo \
+    Ihu:ihu:AskRearMonitorStatus Ihu:ihu:AskSecureMode Ihu:ihu:AskTraceDate Ihu:ihu:AskEtcAdmSettingValue \
+    Ihu:ihu:AskFactoryModeInfo Ihu:ihu:AskETCEcallStatus Ihu:ihu:AskVehicleTypeAndEnergySource \
+    Ihu:ihu:AskUSMMessageTimeout Ihu:ihu:AskVariantCoding Ihu:ihu:AskHUDAbsentStatus \
+    Ihu:ihu:AskDebuggingMode Ihu:ihu:AskMicomCRC Ihu:ihu:AskRxswinInfo $NDG_IDQ \
     Eng:eng:AskMPModeInfo Hdr:hdr:AskHDRSetValue Hdr:hdr:AskHDRCurStatus Hdr:hdr:AskHWRTCInfo \
     Radio:radio:AskSeekStopLevel Radio:radio:AskRadioOffMode; do
     o=${q%%:*}; r=${q#*:}; i=${r%%:*}; m=${r#*:}
@@ -964,7 +859,7 @@ MQ="$W/mq/AppEngineerMode"; mkdir -p "$W/mq"; cp /usr/bin/dbus-send "$MQ" 2>/dev
     echo "== [system] /$o .$m =="; T 5 "$MQ" --system --print-reply --reply-timeout=4000 --dest=com.lge.car.micom "/$o" "com.lge.car.micom.$i.$m" 2>&1; done
   echo "== [session] appphev get_bat_state ==";        T 5 dbus-send --session --print-reply --reply-timeout=4000 --dest=com.lge.hkmc.avn.appfunc.appphev /PhevInterface com.lge.hkmc.avn.appfunc.appphev.phevinterface.get_bat_state 2>&1
   echo "== [session] appphev get_distance_to_empty =="; T 5 dbus-send --session --print-reply --reply-timeout=4000 --dest=com.lge.hkmc.avn.appfunc.appphev /PhevInterface com.lge.hkmc.avn.appfunc.appphev.phevinterface.get_distance_to_empty 2>&1
-} > "$OUT/micom_getters.txt" 2>&1
+} 2>&1 | ndg_scrub > "$OUT/micom_getters.txt"
 wait $MON 2>/dev/null; wait $MON2 2>/dev/null; sync 2>/dev/null
 echo "micom: monitor($(wc -l <"$OUT/micom_monitor.txt" 2>/dev/null) lines) + appphev($(wc -l <"$OUT/appphev_signals.txt" 2>/dev/null) lines) + getters -> $OUT/{micom_*,appphev_signals}.txt" >>"$L"
 # DO NOT CALL (these make MICOM TRANSMIT on CAN): Set*InitialRequest, SetCANFixedMicomRecv, SetDTCRequest, AskDTCReadRequest, .tmu/.tmc
@@ -998,10 +893,12 @@ sec "POST-SESSION TELEMETRY SNAPSHOT (did any step above leave a trace?)"
 TD="$OUT/telemetry_after"; mkdir -p "$TD"
 find /log_data -type f -mmin -6 2>/dev/null > "$TD/recently_modified.txt"
 echo "recently-modified /log_data files: $(wc -l <"$TD/recently_modified.txt" 2>/dev/null)" >>"$L"
-tail -c 300000 /log_data/audit/audit.log 2>/dev/null > "$TD/audit.log.tail"
-T 10 dmesg 2>/dev/null | tail -500 > "$TD/dmesg.tail"
+tail -c 300000 /log_data/audit/audit.log 2>/dev/null | ndg_scrub > "$TD/audit.log.tail"
+T 10 dmesg 2>/dev/null | tail -500 | ndg_scrub > "$TD/dmesg.tail"
 echo "WLAN-PHONEHOME blocked attempts this session: $(grep -c WLAN-PHONEHOME "$TD/dmesg.tail" 2>/dev/null)" >>"$L"
-ls -t /log_data/dltlog/* 2>/dev/null | head -3 | while read f; do tail -c 200000 "$f" > "$TD/$(basename "$f").tail" 2>/dev/null; done
+# PRIVACY: DLT is binary (the filter cannot read it) and carries VCRM's position records: raw tails only with LOG_RAW=1
+if ndg_raw; then ls -t /log_data/dltlog/* 2>/dev/null | head -3 | while read f; do tail -c 200000 "$f" > "$TD/$(basename "$f").tail" 2>/dev/null; done
+else echo "DLT tails not copied (binary, may hold position records; LOG_RAW=1 copies them)" >>"$L"; fi
 ls -laR /log_data/vcrm /log_data/mof /log_data/backtrace 2>/dev/null > "$TD/spool_listing.txt"
 sync; echo "telemetry snapshot -> $TD" >>"$L"
 
@@ -1013,7 +910,6 @@ fi   # RECON_RUN
 # Starts 60 s after the payload, in the background, so it never competes with start-up / AA (it is cached, niced,
 # time-limited to 150 s and single-instance itself).
 [ "$SUBRUN" != 1 ] && dbg && { ( sleep 60; sh "$CODE/modules/recon/telemetry-scan.sh" ) >/dev/null 2>&1 </dev/null & echo "telemetry scan scheduled in 60 s -> /tmp/.ndg_telemetry.json" >>"$L"; }
-# <<< mod:recon
 
 # ============================================================ STATUS
 stamp "all sections done"
@@ -1021,9 +917,7 @@ sec "STATUS  end=$(ts)"
 # >>> mod:ssh
 [ -n "$CARIP" ] && echo "SSH: ssh root@$CARIP  (mode=$MODE; egress=$EGRESS)" >>"$L"
 # <<< mod:ssh
-# >>> mod:android-auto
-[ -f /tmp/.ndg_aa_notice.log ] && cp /tmp/.ndg_aa_notice.log "$OUT/aa_notice.log" 2>/dev/null
-# <<< mod:android-auto
+[ -f /tmp/.ndg_aa_notice.log ] && ndg_scrub_cp /tmp/.ndg_aa_notice.log "$OUT/aa_notice.log"
 echo "UNPLUG STICK = full teardown." >>"$L"
 sync; kill "$SYNCPID" 2>/dev/null
 echo "SESSION DONE. Results in $OUT . Unplug to tear down."

@@ -83,3 +83,20 @@ All refused unless the exact bytes match (`AA start-up landmarks … VALIDATED (
   one line `<wired|wireless|none> <since_epoch> <updated_epoch>`, rewritten on change + every 30 s. wireless = a phone TCP
   connection ESTABLISHED on :5288; wired = AppProjection holds a `/dev/bus/usb` node open; updated older than 60 s =
   watcher not running. `/tmp/.ndg_aa_status` stays the wireless module's free-text progress line, not a session state.
+
+## addioCable on the same car (`_addio.sh`, `addio-remove.sh`)
+
+addioCable (LocalPaperAI's wireless CarPlay) installs itself persistently: a boot service
+(`/etc/systemd/system/om-iap2-boot.service`) and its bundle in `/rw_data/om/iap2/`. It uses the same `wlan0` hotspot, the
+same run folder (`/run/iap2bt`), the same binary name (`iap2bt`) and the same CarPlay library as NDG's wireless projection,
+because both build on the ioniq5-mods bridge.
+
+- At plug, `payload.sh` logs whether it is installed and running (`/tmp/.ndg_addio.json` for the hub).
+- When NDG's wireless Android Auto or CarPlay starts (at plug or from the hub), and addioCable is running, NDG runs
+  addioCable's own `iap2_bridge.sh off` first, once per boot. Nothing is deleted; its boot service starts it again on the
+  next boot. This must happen before our start: its `off` kills every `iap2bt`, removes `/run/iap2bt` and restarts vbtd.
+  If NDG's projection is already up, NDG leaves it alone and logs why.
+- Projection settings › **addioCable found** › **Remove** (two taps) runs its own `uninstall --no-reboot`, then restarts
+  NDG's wireless Android Auto / CarPlay if they were running. This is the one NDG action that permanently changes
+  something NDG did not create, so it only runs from that confirmed button. To put addioCable back, use its own stick
+  installer.

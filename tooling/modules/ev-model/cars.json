@@ -1,0 +1,115 @@
+{
+ "_doc": [
+  "Per-car data for ev_aa_model.so (gen_cars.py -> cars_gen.h, built into the .so).",
+  "A car = its variants (one per battery size). The car is found by the MICOM car type (CARTYPE in /tmp/.ndg_car.conf), else PVV; EV_AA_CAR=<id or car> forces one.",
+  "The battery size (setting, else the BMS value via CAN) picks the variant whose band_wh holds it; without a size the car's default variant is used.",
+  "Keys left out of a variant take the 'defaults' (the Inster's estimates). curve_kw = DC charger output kW per display-SoC % 0..100 (101 values) for a pack of curve_ref_wh; omit it when unknown (Maps then shows charge time as unknown).",
+  "source: tested (checked on a car) / community / estimate. Add or fix a car by a pull request with a published source."
+ ],
+ "defaults": {
+  "mass_kg": 1500,
+  "motor_w": 85000,
+  "road_a_n": 196.0,
+  "road_b": 0.0,
+  "road_c": 0.493,
+  "regen": [
+   [0,60000],
+   [85,60000],
+   [90,45000],
+   [95,25000],
+   [100,10000]
+  ],
+  "dc_eff": 0.95,
+  "ac_eff": 0.9
+ },
+ "cars": [
+  {
+   "car": "inster",
+   "name": "Hyundai Inster",
+   "cartype": [
+    "AX"
+   ],
+   "pvv": [
+    "0x55"
+   ],
+   "variants": [
+    {
+     "id": "inster-lr",
+     "name": "Hyundai Inster Long Range (49 kWh)",
+     "source": "tested",
+     "verified": 1,
+     "default": 1,
+     "band_wh": [45500,53000],
+     "capacity_wh": 49000,
+     "dc_peak_w": 80000,
+     "obc_w": 10500,
+     "curve_ref_wh": 49000,
+     "curve_kw": [15,68,69,70,71,71,71,72,72,72,72,73,73,73,73,73,73,74,74,74,74,74,74,74,74,75,75,75,75,75,75,75,75,76,76,76,76,76,76,76,76,77,77,77,77,77,78,78,78,78,79,79,79,79,79,79,80,80,80,80,80,76,76,76,76,77,68,68,68,68,68,43,42,42,41,40,33,32,32,31,30,25,25,24,24,24,23,23,23,23,22,22,22,21,21,19,17,16,13,11,8],
+     "note": "EVKX 'Hyundai INSTER Long Range' DC curve (charger output kW per display-SoC %, estimated from manufacturer data; 10-80 % = 30 m 55 s); 49000 Wh per 100 displayed % measured on the car (pack V x A per %) and = the BMS's CR_Bms_EvEnergyCapa (can0 0x56D)"
+    },
+    {
+     "id": "inster-sr",
+     "name": "Hyundai Inster Standard Range (42 kWh)",
+     "source": "estimate",
+     "verified": 0,
+     "default": 0,
+     "band_wh": [38000,45499],
+     "capacity_wh": 42000,
+     "mass_kg": 1470,
+     "motor_w": 71100,
+     "dc_peak_w": 73000,
+     "obc_w": 10500,
+     "curve_ref_wh": 42000,
+     "curve_kw": [14,62,63,64,65,65,65,66,66,66,66,67,67,67,67,67,67,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,69,69,69,69,69,69,69,69,70,70,70,70,70,71,71,71,71,72,72,72,72,72,72,73,73,73,73,73,69,69,69,69,70,62,62,62,62,62,39,38,38,37,36,30,29,29,28,27,23,23,22,22,22,21,21,21,21,20,20,20,19,19,17,16,15,12,10,7],
+     "note": "estimate from published specs; not checked on a car"
+    }
+   ]
+  },
+  {
+   "car": "ev6",
+   "name": "Kia EV6",
+   "cartype": [
+    "CV",
+    "CV1"
+   ],
+   "pvv": [
+    "0x1d"
+   ],
+   "variants": [
+    {
+     "id": "ev6-lr-800v",
+     "name": "Kia EV6 Long Range 800 V (74.0 kWh)",
+     "source": "community",
+     "verified": 0,
+     "default": 1,
+     "band_wh": [70000,80000],
+     "capacity_wh": 74000,
+     "dc_peak_w": 235000,
+     "note": "community data; no charging curve yet"
+    },
+    {
+     "id": "ev6-sr",
+     "name": "Kia EV6 Standard Range (58 kWh)",
+     "source": "estimate",
+     "verified": 0,
+     "default": 0,
+     "band_wh": [50000,62000],
+     "capacity_wh": 58000,
+     "dc_peak_w": 175000,
+     "note": "published specs; no charging curve yet"
+    }
+   ]
+  }
+ ],
+ "fallback": {
+  "id": "fallback",
+  "name": "no car data (fallback estimates)",
+  "source": "estimate",
+  "verified": 0,
+  "default": 1,
+  "band_wh": [0,0],
+  "capacity_wh": 49000,
+  "note": "used when the car is not in this file: the Inster's physics, no curve",
+  "car_name": "no car data"
+ }
+}

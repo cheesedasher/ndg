@@ -13,6 +13,8 @@ Item {
     property string unit: "kW"
     property string src: ""
     property string foot: ""          // non-empty = replaces the "peak · regen" line under the value
+    property color footColor: "#A3A8AE"
+    property string valueText: ""     // non-empty = shown instead of the number (e.g. "--" = no data; the needle rests at 0)
     onValueChanged: cv.requestPaint()
     Canvas {
         id: cv
@@ -35,14 +37,14 @@ Item {
             c.fillStyle = "#F4F5F6"; c.beginPath(); c.arc(cx, cy, 7, 0, 2 * Math.PI); c.fill()
         }
     }
-    Text { x: 0; y: cv.height * 0.56 - 10; text: g.min; color: "#6B7077"; font.family: "HKMC_FONT_R"; font.pixelSize: 15 }
-    Text { anchors.right: parent.right; y: cv.height * 0.56 - 10; text: g.max; color: "#6B7077"; font.family: "HKMC_FONT_R"; font.pixelSize: 15 }
+    Text { x: 0; y: cv.height * 0.56 - 10; text: g.min; color: "#B4B9BF"; font.family: "HKMC_FONT_R"; font.pixelSize: 21 }
+    Text { anchors.right: parent.right; y: cv.height * 0.56 - 10; text: g.max; color: "#B4B9BF"; font.family: "HKMC_FONT_R"; font.pixelSize: 21 }
     Column {
         anchors.horizontalCenter: parent.horizontalCenter; y: parent.height * 0.62
-        Text { anchors.horizontalCenter: parent.horizontalCenter; text: g.value.toFixed(1) + " " + g.unit
+        Text { anchors.horizontalCenter: parent.horizontalCenter; text: g.valueText !== "" ? g.valueText + " " + g.unit : g.value.toFixed(1) + " " + g.unit
                color: g.value < 0 ? "#6FD98A" : "#F4F5F6"; font.family: "HKMC_FONT_B"; font.pixelSize: 38 }
         Text { anchors.horizontalCenter: parent.horizontalCenter; text: g.foot !== "" ? g.foot : ("peak " + g.peak.toFixed(0) + " kW  ·  regen " + g.regen.toFixed(0) + " kW")
-               color: "#A3A8AE"; font.family: "HKMC_FONT_R"; font.pixelSize: 17 }
+               color: g.footColor; font.family: "HKMC_FONT_R"; font.pixelSize: 17 }
         Text { anchors.horizontalCenter: parent.horizontalCenter; text: NT.dbg(g) ? g.src : NT.clean(g.src); color: "#565B62"; font.family: "HKMC_FONT_R"; font.pixelSize: 14 }
     }
 }

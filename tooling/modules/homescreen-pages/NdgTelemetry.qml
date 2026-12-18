@@ -89,14 +89,15 @@ Item {
                            visible: modelData.pending > 0; text: modelData.pending + " not scanned yet" } } } }
     }
     // details of the tapped source: how it is uploaded and how sure we are
-    Column { x: 0; y: 498; width: pg.width; spacing: 3
-        Text { width: parent.width; elide: Text.ElideRight; font.family: "HKMC_FONT_R"; font.pixelSize: 16; color: "#E6E8EA"
+    // stops above the status footer (was overlapping it when the source details wrapped to two lines)
+    Column { x: 0; y: 498; width: pg.width; spacing: 3; height: pg.height - 26 - 498; clip: true
+        Text { width: parent.width; elide: Text.ElideRight; font.family: "HKMC_FONT_R"; font.pixelSize: 16; color: "#E6E8EA"; visible: text !== ""   // empty lines took room and pushed the note below the clip
                text: pg.selCat ? (pg.selCat.n + "  ·  " + pg.mLabel(pg.selCat.m) + (pg.selCat.t && pg.selCat.t !== "-" ? "  ·  " + pg.selCat.t : "")) : "" }
-        Text { width: parent.width; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight; font.family: "HKMC_FONT_R"; font.pixelSize: 14; color: "#A3A8AE"
+        Text { width: parent.width; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight; font.family: "HKMC_FONT_R"; font.pixelSize: 14; color: "#A3A8AE"; visible: text !== ""
                text: pg.selCat && pg.selCat.x ? ("Sent as: " + pg.selCat.x + "   ·   Evidence: " + pg.selCat.e) : "" }
-        Text { width: parent.width; elide: Text.ElideRight; font.family: "HKMC_FONT_R"; font.pixelSize: 14; color: "#8A8F96"
+        Text { width: parent.width; elide: Text.ElideRight; font.family: "HKMC_FONT_R"; font.pixelSize: 14; color: "#8A8F96"; visible: text !== ""
                text: pg.selCat && pg.selCat.c ? ("Confidence: " + pg.selCat.c) : "" }
-        Text { width: parent.width; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight; font.family: "HKMC_FONT_R"; font.pixelSize: 13; color: "#6B7077"
+        Text { width: parent.width; elide: Text.ElideRight; font.family: "HKMC_FONT_R"; font.pixelSize: 13; color: "#6B7077"
                text: "All uploads go TmsVcrmApp -> MOFManager (the only process with TLS) -> HTTPS to Hyundai's VCRM; server requests arrive over MQTT. A 'server pull' happens only when Hyundai asks for that car. "
                      + "Our tools show up in the DLT log via ApplicationManager's watchdog process list. 'SINON' is also the car's own USB-runner service, so it appears in normal logs." }
     }

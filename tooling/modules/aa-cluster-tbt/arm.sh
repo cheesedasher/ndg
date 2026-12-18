@@ -18,8 +18,14 @@
 #   AA_NAV_DUMP (4000: decoded field dumps of the rich nav messages, discovery)
 #   Stick setting AA_NAV_AAP16 (default 1): the receiver itself asks the phone for AAP 1.6 (rich 0x8006/0x8007: destination,
 #   ETA, lanes, waypoints), wired and wireless. AA_TBT_VER16=1 (old: via the wireless helper only) is no longer needed.
+#   Stick setting AA_NAV_RICH (default 0): 1 = ask for 1.7 instead of 1.6 (experiment: does the phone then send more than one
+#   step / new fields? The receiver logs MULTI-STEP / NEW FIELD lines; features/aa-cluster-tbt/AA-NAV-PROTOCOL.md).
 . "$(dirname "$0")/../_common.sh"
 BIN="$NDG_CODE/bin"; SO=aa_nav.so
+<<<<<<< HEAD
+=======
+# 260128, 260319, 240710 (community: an Ioniq 5 AU owner's binaries; every landmark validated, 7/7 hooks armed)
+>>>>>>> upstream/develop
 EXP_RCV=124796e1c62220f62471d4ea8fb0372fdf90049aca698cd2284c594d26541718,0d71cefcd2b091c00cf6bc027c71b03552151ffa652bfef6d484534b94e5c563,4b676f817032513515967ed2dd308e811b737858b9ad180990fec70336e838dd
 EXP_LHU=11048155923138422fa3028017172761d6b40810d344d697e87669336ec95267,59c31ae0359a8720e75afc3ee3037c3c18f15ffba71347fb46dd5d9691726865,791a6321ad200be2019906a19170869a676e7067c9402cb7a14b7cca6f1b02aa
 SLOG=/tmp/aa_nav.log; FIFO=/tmp/aa_nav.cmd; REC=/tmp/.ndg_aa_nav.json; CONF=/tmp/aa_nav.conf
@@ -30,8 +36,15 @@ fifo_send(){ [ -p "$FIFO" ] || return 1; T 3 sh -c "echo '$1' > $FIFO"; }
 S0=0; wait_log(){ i=0; while [ $i -lt "$2" ]; do tail -n +$((S0+1)) "$SLOG" 2>/dev/null | grep -qE "$1" && return 0; sleep 1; i=$((i+1)); done; return 1; }
 # copy to a temp name and replace only when the copy is non-empty: a failed or empty read never wipes the stick copy
 # (the stick got a 0-byte aa_nav.log after the receiver's old rename-rotation)
-cpk(){ cp "$1" "$2.new" 2>/dev/null && [ -s "$2.new" ] && mv -f "$2.new" "$2" || rm -f "$2.new" 2>/dev/null; }
-grab(){ cpk "$SLOG" "$OUT/aa_nav.log"; [ -s "$SLOG.1" ] && cpk "$SLOG.1" "$OUT/aa_nav.log.1"; cpk "$REC" "$OUT/aa_nav_record.json"; sync; }
+# PRIVACY: street / destination text and raw AA payloads are hidden in the stick copies (ndg_scrub nav); LOG_RAW=1 keeps them
+cpk(){ ndg_scrub nav < "$1" > "$2.new" 2>/dev/null && [ -s "$2.new" ] && mv -f "$2.new" "$2" || rm -f "$2.new" 2>/dev/null; }
+# the logs (up to 2 x 4 MiB, grabbed every 10 s): only the COMPLETE lines added since the last grab go through the filter
+# and are appended (a half-written line is never filtered, so a split quote cannot leak). Fewer lines than last time = the
+# receiver switched / restarted that file: start the copy again. Line offsets live in RAM.
+cpl(){ _n=$(wc -l < "$1" 2>/dev/null); _n=${_n:-0}; _of="/tmp/.ndg_aanav_off.${2##*/}"; _o=$(cat "$_of" 2>/dev/null); _o=${_o:-0}
+  [ -f "$2" ] || _o=0; [ "$_n" -lt "$_o" ] && { _o=0; : > "$2"; }; [ "$_n" -gt "$_o" ] || return 0
+  tail -n +$((_o+1)) "$1" 2>/dev/null | head -n $((_n-_o)) | ndg_scrub nav >> "$2" && echo "$_n" > "$_of"; }
+grab(){ cpl "$SLOG" "$OUT/aa_nav.log"; [ -s "$SLOG.1" ] && cpl "$SLOG.1" "$OUT/aa_nav.log.1"; cpk "$REC" "$OUT/aa_nav_record.json"; sync; }
 session_active(){
   for d in /sys/bus/usb/devices/*; do
     [ "$(cat "$d/idVendor" 2>/dev/null)" = 18d1 ] && case "$(cat "$d/idProduct" 2>/dev/null)" in 2d0[0-5]) echo "wired(AOA $(basename "$d"))"; return 0;; esac
@@ -44,7 +57,7 @@ if [ "${NDG_REVERT:-0}" = 1 ]; then
   sec "REVERT aa-cluster-tbt (follower stop + shim disarm, no restart)"
   sh "$NDG_MODS/aa-cluster-tbt/follow.sh" stop >>"$L" 2>&1
   if loaded "$P"; then : >>"$SLOG"; S0=$(wc -l <"$SLOG"); fifo_send disarm || mark "WARN: $FIFO missing"; wait_log "disarm \(" 5
-       tail -n +$((S0+1)) "$SLOG" >>"$L"; mark "REVERTED: follower stopped (cluster cleared), receiver disarmed in AppProjection pid $P"
+       tail -n +$((S0+1)) "$SLOG" | ndg_scrub nav >>"$L"; mark "REVERTED: follower stopped (cluster cleared), receiver disarmed in AppProjection pid $P"
   else mark "follower stopped; receiver not loaded (pid ${P:-none})"; fi
   grab; finish 0
 fi
@@ -56,19 +69,25 @@ grep -q '^AA_CLUSTER_TBT=1' /tmp/.ndg_settings.conf 2>/dev/null || grep -q '^AA_
   || { mark "REFUSED: neither AA_CLUSTER_TBT=1 nor AA_PRECOND=1/2 (hub > Android Auto)"; finish 2; }
 for pair in "libreceiver-lib.so $EXP_RCV" "liblinux-head-unit.so $EXP_LHU"; do set -- $pair
   got=$(sha256sum "/app/lib/$1" 2>/dev/null | cut -c1-64)
-  case ",$2," in *",${got:-none},"*) true;; *) false;; esac && echo "  fingerprint OK  /app/lib/$1" >>"$L" || { mark "REFUSED: /app/lib/$1 differs from the validated 260128/260319 builds (got $got)"; finish 2; }; done
+  case ",$2," in *",${got:-none},"*) true;; *) false;; esac && echo "  fingerprint OK  /app/lib/$1" >>"$L" || { mark "REFUSED: /app/lib/$1 differs from the validated 260128/260319/240710 builds (got $got)"; finish 2; }; done
 for f in ndg_inject "$SO" CANService; do [ -f "$BIN/$f" ] || { mark "REFUSED: missing $BIN/$f"; finish 3; }; done
 W=${AA_NAV_WAIT:-60}; i=0
 # 0.5 s polls: a wired phone can connect seconds after AppProjection starts; arm before that
 while [ -z "$P" ] && [ $i -lt $((W*2)) ]; do sleep 0.5 2>/dev/null || { sleep 1; i=$((i+1)); }; i=$((i+1)); P=$(pidof1 AppProjection); done; i=$((i/2))
 [ -n "$P" ] || { mark "REFUSED: AppProjection not running (waited ${W}s)"; finish 3; }
+# fresh boot: AppProjection is restarted once ~30-40 s after start-up -> wait for a pid that stays (android-auto/_aa_pid.sh;
+# 8 s watched, immediate on a warm head unit). On-car the injectors used the first pid and STOPped "alive=NO".
+. "$NDG_MODS/android-auto/_aa_pid.sh"
+_sp=$(aa_stable_pid AppProjection "${AA_STABLE_S:-8}" 60 "$L"); [ -n "$_sp" ] && P=$_sp
 echo "  AppProjection pid=$P smack=$(cat /proc/$P/attr/current 2>/dev/null)" >>"$L"
 
 sec "S1 RAM files (tmpfs only)"
 setv(){ sed -n "s/^$1=\([0-9]*\).*/\1/p" /tmp/.ndg_settings.conf 2>/dev/null | head -n 1; }
 AAP16=$(setv AA_NAV_AAP16); AAP16=${AAP16:-${AA_NAV_AAP16:-1}}     # stick setting; default 1 = ask the phone for AAP 1.6 (rich nav)
-{ echo "AA_NAV_START=${AA_NAV_START:-1}"; echo "AA_NAV_RAWLOG=${AA_NAV_RAWLOG:-600}"; echo "AA_NAV_AUTOARM=1"; echo "AA_NAV_CREATE=1"
-  echo "AA_NAV_AAP16=$AAP16"; echo "AA_NAV_DUMP=${AA_NAV_DUMP:-4000}"; } > "$CONF"
+RICH=$(setv AA_NAV_RICH); RICH=${RICH:-${AA_NAV_RICH:-0}}           # stick setting; 1 = ask for 1.7 instead (experiment: more steps / new fields?)
+RAWN=${AA_NAV_RAWLOG:-600}; [ "$RICH" = 1 ] && RAWN=${AA_NAV_RAWLOG:-5000}  # the 1.7 experiment records the raw phone packets
+{ echo "AA_NAV_START=${AA_NAV_START:-1}"; echo "AA_NAV_RAWLOG=$RAWN"; echo "AA_NAV_AUTOARM=1"; echo "AA_NAV_CREATE=1"
+  echo "AA_NAV_AAP16=$AAP16"; echo "AA_NAV_RICH=$RICH"; echo "AA_NAV_DUMP=${AA_NAV_DUMP:-4000}"; } > "$CONF"
 : >>"$SLOG"; : >>"$SLOG.1"; [ -f "$REC" ] || : > "$REC"; [ -p "$FIFO" ] || { rm -f "$FIFO"; mkfifo "$FIFO"; }
 chmod 666 "$CONF" "$SLOG" "$SLOG.1" "$REC" "$FIFO" 2>/dev/null     # the receiver alternates between the two log files
 command -v chsmack >/dev/null 2>&1 && chsmack -a '*' "$CONF" "$SLOG" "$SLOG.1" "$REC" "$FIFO" >>"$L" 2>&1
@@ -91,17 +110,17 @@ else
   chmod 755 "$STG/ndg_inject"; chmod 644 "$STG/$SO"
   command -v chsmack >/dev/null 2>&1 && chsmack -a '*' "$STG" "$STG/$SO" >>"$L" 2>&1
   sha256sum "$STG/ndg_inject" "$STG/$SO" >>"$L" 2>&1
-  # 85 (EV model) / 76 (wireless) inject into the same process at plug: ndg_inject refuses a traced target -> wait our turn
-  i=0; while [ $i -lt 60 ] && [ "$(sed -n 's/^TracerPid:[[:space:]]*//p' /proc/$P/status 2>/dev/null)" != 0 ]; do sleep 1; i=$((i+1)); done
-  run 30 "$STG/ndg_inject" "$P" "$STG/$SO"; sleep 1
-  if ! loaded "$P"; then sleep 5; run 30 "$STG/ndg_inject" "$P" "$STG/$SO"; sleep 1; fi     # one retry (another injector raced us)
-  loaded "$P" || { mark "STOP: inject failed (AppProjection alive=$([ -d /proc/$P ] && echo yes || echo NO))"; grab; finish 5; }
+  # 85 (EV model) / 76 (wireless) inject into the same process at plug: ndg_inject refuses a traced target -> wait our turn.
+  # aa_inject_stable waits for that, and re-resolves the pid if AppProjection restarted (on-car the old loop waited 60 s on
+  # a dead pid's empty TracerPid, then failed twice on it).
+  aa_inject_stable AppProjection "$STG/ndg_inject" "$STG/$SO" "${AA_INJECT_WAIT:-90}"; [ -n "$AA_IPID" ] && P=$AA_IPID
+  loaded "$P" || { mark "STOP: inject failed (AppProjection pid ${P:-none} alive=$([ -n "$P" ] && [ -d /proc/$P ] && echo yes || echo NO))"; grab; finish 5; }
   mark "LOADED: $SO in AppProjection pid $P"
   wait_log "ARMED:|NOT validated|arm: REFUSED|arm: FAILED" 6
 fi
-NEW=$(tail -n +$((S0+1)) "$SLOG" 2>/dev/null); echo "$NEW" >>"$L"
+NEW=$(tail -n +$((S0+1)) "$SLOG" 2>/dev/null); echo "$NEW" | ndg_scrub nav >>"$L"
 if echo "$NEW" | grep -q "ARMED:\|already"; then mark "RECEIVER ARMED (7 slots, landmarks validated; $(echo "$NEW" | grep -o 'AAP16: [^-]*' | tail -n 1))"
-elif [ -z "$NEW" ]; then mark "WARN: the receiver wrote nothing to $SLOG (SMACK? see /run/ndg_aanav/aa_nav.log)"; tail -20 /run/ndg_aanav/aa_nav.log >>"$L" 2>/dev/null
+elif [ -z "$NEW" ]; then mark "WARN: the receiver wrote nothing to $SLOG (SMACK? see /run/ndg_aanav/aa_nav.log)"; tail -20 /run/ndg_aanav/aa_nav.log 2>/dev/null | ndg_scrub nav >>"$L"
 else mark "STOP: receiver loaded but NOT armed (landmark/slot validation refused - nothing hooked; no follower started)"; grab; finish 6; fi
 
 sec "S3 cluster follower (CANService nav-follow)"

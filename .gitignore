@@ -10,6 +10,8 @@ AGENT-BRIEF-*.md
 WORK-TRACKER.md
 INDEX.md
 tmp/
+# Claude Code MCP registration (local paths: the gen5w VM bench on this host)
+.mcp.json
 
 # --- built binaries + archives (CI builds them from source: third_party/build-all.sh) ---
 tooling/bin/*

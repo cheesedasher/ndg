@@ -7,6 +7,7 @@
 #     frame of every bus, rotates at NDG_RECMAX, pause/resume works, and --replay of the recording == --replay of the input
 # 5. battery keys (FIELDS.md): slices of the evening drive (load, battery heating, driver-only toggles), the
 # night AC-charging capture, a synthetic DC charge (charging-curve recorder), null-until-seen, source defaults
+#  7. 3D-High extras from contributors (synthetic frames): BT_MIN/CDOOR, 0x0C832001 SoC, EV6 thermal, 3DH PCST
 #  6. thermal + power accounting: OTHER_KW parked/heating/driving/charging, DLOSS_KW, coolant pump 0x4DE through a
 #     precondition cycle, COOL_T1/T2, A/C compressor rpm/on, the 2 s cycling history "TH"
 # Usage: ./test_canrx.sh [bin]   (exit 0 = all pass)
@@ -80,10 +81,10 @@ L=[l for l in txt.splitlines() if l and l[0]!='#']; t=[int(l.split()[0]) for l i
 ok = ok and all(b>=a for a,b in zip(t,t[1:]))
 print("    paused JSON:", {k:p[k] for k in ('on','paused','active','frames')}, " lines", len(L)); sys.exit(0 if ok else 1)
 EOS
-python3 -I - "$T" <<'EOS' && ok "content: every non-comment line parses (t, canN, ID, dlc, dlc bytes); per-bus counts in JSON == lines in the file" || ko "content"
+python3 -I - "$T" <<'EOS' && ok "content: every non-comment line parses (t, bus, ID, dlc or F<len>, bytes); per-bus counts in JSON == lines in the file" || ko "content"
 import json,sys,re; T=sys.argv[1]
 f=json.load(open(T+'/rec_final.a.json'))['REC']; txt=open(T+'/rec_all.txt').read().splitlines()
-L=[l for l in txt if l and l[0]!='#']; bad=[l for l in L if not re.match(r'^\d+ can[0-3] ([0-9A-F]{3}|[0-9A-F]{8}) (\d)( [0-9A-F]{2})*$',l) or len(l.split())!=4+int(l.split()[3])]
+L=[l for l in txt if l and l[0]!='#']; bad=[l for l in L if not re.match(r'^\d+ \S+ ([0-9A-F]{3}|[0-9A-F]{8}) (\d|F\d+)( [0-9A-F]{2})*$',l) or len(l.split())!=4+int(l.split()[3].lstrip('F'))]
 per=[sum(1 for l in L if l.split()[1]=='can%d'%b) for b in range(3)]
 print("    REC:", {k:f[k] for k in ('frames','bytes','part','bf','err')}, "file per-bus", per, "bad", len(bad))
 sys.exit(0 if not bad and f['bf'][:3]==per and f['frames']==len(L) else 1)
@@ -184,6 +185,28 @@ EOS
 fi
 [ "$(J base "s['OTHER_KW']<-4")" = True ] && ok "AC charging: OTHER_KW $(J base "s['OTHER_KW']") kW = the charger's power into the HV bus (pack $(J base "s['BATT_KW']") kW minus the loads)" || ko "chg OTHER $(J base "s['OTHER_KW']")"
 [ "$(J none "s['OTHER_KW'],s['COOL_ACT'],s['AC_RPM'],s['DLOSS_KW']")" = "None|None|None|None" ] && ok "thermal/power keys null until decoded" || ko "nulls2 $(J none "s['OTHER_KW'],s['COOL_ACT']")"
+
+echo "== 7. 3D-High extras (synthetic frames; contributors' decodes) =="
+# beckershoff cad1471: 0x2FC B2 min cell temp, 0x3AA charge door. Oldcustard cdae7fe: SoC from 0x0C832001, 0 rejected.
+# ultragain's issue (EV6): 0x25D d5>>6 == 2 = armed, heating = d2 > 0 or 0x2AD d1 b4-5 == 1; d3 = heater energy x100 Wh;
+# EV6 only: 0x2FC B3 max cell temp, 0x364 B3 coolant pump, B4 inlet, B5 return.
+x3(){ # x3 <tag> <carconf text> <extra frame lines...>
+  local tag=$1 cc=$2; shift 2; python3 -I "$HERE/gen_synth_capture.py" 3dh "$T/$tag.txt" 5
+  for l in "$@"; do echo "$l" >> "$T/$tag.txt"; done; printf "$cc" > "$T/$tag.conf"; rp "$T/$tag.txt" "$tag" "$T/$tag.conf"; }
+x3 x3a 'CARTYPE=NE\nOPTCANDB=Generation3High\n' "6000 can0 2FC 8 00 00 EC 1E 00 00 00 A0" "6001 can0 3AA 8 00 00 00 00 02 00 00 00" \
+   "6002 can1 0C832001 8 00 00 00 00 00 00 00 9F" "6003 can1 0C832001 8 00 00 00 00 00 00 00 00" "6004 can0 2FC 8 00 00 00 1E 00 00 00 00" \
+   "6005 can1 364 8 00 00 00 60 14 12 00 00"
+[ "$(J x3a "s['BT_MIN'],s['BT_MAX'],s['CDOOR'],s['SOC'],s['SOC_SRC'],s['COOL_ACT']")" = "-20|None|1|79.5|3DH:321|None" ] \
+  && ok "Ioniq 5: BT_MIN -20 C (0x2FC B2, a later 0 ignored), CDOOR 1 = open (0x3AA), SoC 79.5 from 0x0C832001 (0 rejected on both IDs); no EV6 keys" \
+  || ko "x3a $(J x3a "s['BT_MIN'],s['BT_MAX'],s['CDOOR'],s['SOC'],s['SOC_SRC'],s['COOL_ACT']")"
+[ "$(J x3a "s['PCST'],s['PCIND'],s['HEATW'],s['BT_HEATER'],s['EHEAT']")" = "2|1|1500|1500|0" ] \
+  && ok "3DH heating: PCST 2 (d2 1500 W), PCIND 1, BT_HEATER = HEATW 1500 W, EHEAT 0 Wh (0x25D d3)" || ko "x3a pc $(J x3a "s['PCST'],s['PCIND'],s['HEATW'],s['BT_HEATER'],s['EHEAT']")"
+x3 x3b 'CARTYPE=CV1\nOPTCANDB=Generation3High\n' "6000 can0 2FC 8 00 00 EC 1E 00 00 00 A0" "6001 can1 364 8 00 00 00 60 14 12 00 00" \
+   "6002 can0 25D 8 00 00 00 07 00 80 00 00" "6003 can0 2AD 8 00 00 00 00 00 00 00 00"
+[ "$(J x3b "s['CAR'],s['BT_MIN'],s['BT_MAX'],s['COOL_ACT'],s['BT_INLET'],s['BT_OUTLET'],s['PCST'],s['EHEAT']")" = "EV6/3DHigh|-20|30|96|20|18|1|700" ] \
+  && ok "EV6 (CV1): BT_MAX 30 C (0x2FC B3), pump 96 / inlet 20 C / return 18 C (0x364), armed without heat -> PCST 1, EHEAT 700 Wh" \
+  || ko "x3b $(J x3b "s['CAR'],s['BT_MIN'],s['BT_MAX'],s['COOL_ACT'],s['BT_INLET'],s['BT_OUTLET'],s['PCST'],s['EHEAT']")"
+[ "$(J base "s['CDOOR']")" = None ] && ok "CDOOR null on the 2D capture" || ko "cdoor2d $(J base "s['CDOOR']")"
 
 echo "== 4. rate estimate from the real capture =="
 python3 -I - "$CAP" <<'EOS'

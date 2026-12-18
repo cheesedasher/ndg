@@ -26,7 +26,9 @@ Item {
     Timer { interval: 500; running: true; repeat: true; triggeredOnStart: true; onTriggered: pg.sample() }
 
     Text { x: 0; y: 0; text: "Speed"; color: "#F4F5F6"; font.family: "HKMC_FONT_B"; font.pixelSize: 34 }
-    Text { x: 116; y: 12; text: pg.lbl("vehicle · chassis (can1 I-CAN mirror, 10 Hz)"); color: "#A3A8AE"; font.family: "HKMC_FONT_R"; font.pixelSize: 20 }
+    // fast CAN data never seen on this car (hub.fastNote(), ndg_canrx FAST_SEEN 0): the subtitle becomes a short amber note
+    Text { x: 116; y: 12; width: pg.width - 116; elide: Text.ElideRight; property string fn: pg.hub ? pg.hub.fastNote() : ""
+           text: fn !== "" ? fn : pg.lbl("vehicle · chassis (can1 I-CAN mirror, 10 Hz)"); color: fn !== "" ? "#D9A441" : "#A3A8AE"; font.family: "HKMC_FONT_R"; font.pixelSize: fn !== "" ? 18 : 20 }
 
     NdgCard {
         x: 0; y: 52; width: 520; height: 262; title: "Displayed speed"
@@ -109,7 +111,8 @@ Item {
         x: 1044; y: 52; width: pg.width - 1044; height: 262; title: "Odometer · range"
         Column { x: 0; y: 0; width: parent.width; spacing: 2
             NdgRow { label: "Odometer"; value: pg.f1(pg.hub ? pg.hub.num("ODO") : NaN) + " km"; src: pg.hub ? pg.hub.srcTag(pg.hub.srca("odo")) + pg.hub.ago("odo") : "" }
-            NdgRow { label: pg.lbl("Odometer (can1 CLU12)"); value: pg.f1(pg.cs("1:5B0", "CF_Clu_Odometer")) + " km"; src: "CAN1 0x5B0" }
+            // the raw cluster odometer is a cross-check of the row above: shown with technical labels only
+            NdgRow { visible: !(pg.hub && pg.hub.debug === false); label: pg.lbl("Odometer (can1 CLU12)"); value: pg.f1(pg.cs("1:5B0", "CF_Clu_Odometer")) + " km"; src: "CAN1 0x5B0" }
             NdgRow { label: pg.lbl("Range (cluster CLU13)"); value: pg.f1(pg.cs("1:50C", "CF_Clu_DTE"), 0) + " km"; src: "CAN1 0x50C" }
             NdgRow { label: "Avg consumption"; value: pg.f1(pg.cs("1:50C", "CF_Clu_AvgFCI")) + " kWh/100"; src: "CAN1 0x50C · CAN0 0x1DA" }
         }

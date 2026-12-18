@@ -30,12 +30,24 @@ Item {
     // y axes: a "nice" grid step (1/2/2.5/5 x 10^n) giving ~4 lines over range r
     function niceStep(r) { var raw = Math.max(r, 0.001) / 4, p = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10)), m = raw / p
                            return (m <= 1 ? 1 : (m <= 2 ? 2 : (m <= 2.5 ? 2.5 : (m <= 5 ? 5 : 10)))) * p }
+    // charging / regen colour for the part of the power graph below 0 kW (Battery and Motor views)
+    // plain strings, never a QML color: the car's Qt 5.4 Canvas took a color OBJECT for strokeStyle without updating the
+    // style it compares string assignments against, so the next "#5BD17A" was skipped as "unchanged" and the line stayed
+    // violet after regen ended. Every canvas style here is a string.
+    property string negColor: "#B48CFF"
+    property string negFill: "rgba(180,140,255,0.18)"
     function axisLabel(v) { return Math.abs(v - Math.round(v)) < 1e-6 ? Math.round(v).toFixed(0) : v.toFixed(1) }
     property bool viewPicked: false         // the user tapped a view: stop auto-switching
     property var chg: ({})                  // /tmp/.ndg_chg.json
     // (round 3): gauge + sparkline source, Battery (pack V x A, default) | Motor (motor / regen). The choice is kept in
     // hub.prefs when the hub offers it (survives page switches), else only while this page is open.
-    property string psrc: (hub && hub.prefs && hub.prefs.batPsrc) ? hub.prefs.batPsrc : "battery"
+    // Default = the stick setting BAT_PSRC (NDG Settings › Battery page power): 0 auto = pack, else the motor with a clear
+    // "motor only" label; 1 = pack only (no fallback: "--" when the car gives no pack values); 2 = motor.
+    property string psrc: (hub && hub.prefs && hub.prefs.batPsrc) ? hub.prefs.batPsrc : ((hub && hub.batPsrc === 2) ? "motor" : "battery")
+    property bool packOnly: !!(hub && hub.batPsrc === 1)
+    // the Battery view shows the MOTOR value because this car gives no pack V/A (3D-High, 3D-Low, or not decoded yet)
+    property bool motorOnly: psrc === "battery" && !packKw && !packOnly
+    property bool noPack: psrc === "battery" && !packKw && packOnly
     function setPsrc(v) { psrc = v; try { if (hub && hub.prefs) hub.prefs.batPsrc = v } catch (e) {} ; graph.requestPaint() }
     property var ringM: []                  // motor kW ring, same slots as ring
     property real peakM: 0
@@ -96,6 +108,7 @@ Item {
         var b = hv("BATT_KW")
         if (p) { kw = p.kw; packKw = true; kwSrc = "CAN1 0x595 · fast feed" }
         else if (!isNaN(b)) { kw = b; packKw = true; kwSrc = ct("BATT_KW") }
+        else if (packOnly) { kw = 0; packKw = false; kwSrc = "no battery V/A from this car (setting: battery only)" }
         else { kw = isNaN(mk) ? 0 : mk; packKw = false; kwSrc = "motor only · " + msrc }
         if (kw > peak) peak = kw
         if (packKw && kw < peakIn) peakIn = kw
@@ -129,7 +142,9 @@ Item {
 
     // ---- header ----
     Text { x: 0; y: 0; text: "Battery"; color: "#F4F5F6"; font.family: "HKMC_FONT_B"; font.pixelSize: 34 }
-    Text { x: 140; y: 12; text: "traction battery · power · live"; color: "#A3A8AE"; font.family: "HKMC_FONT_R"; font.pixelSize: 20 }
+    // fast CAN data never seen on this car (hub.fastNote(), ndg_canrx FAST_SEEN 0): the subtitle becomes a short amber note
+    Text { x: 140; y: 12; width: pg.width - 140 - 500; elide: Text.ElideRight; property string fn: pg.hub ? pg.hub.fastNote() : ""
+           text: fn !== "" ? fn : "traction battery · power · live"; color: fn !== "" ? "#D9A441" : "#A3A8AE"; font.family: "HKMC_FONT_R"; font.pixelSize: fn !== "" ? 18 : 20 }
     // e: drive controls (drive-controls analysis): mode can0 0x15D/0x05B (vendor-exact), regen level can1 0x202 B2>>4
     // (ours: 4 = i-PEDAL, 15 = Smart Cruise), motor torque can1 0x201 (x0.1, scale assumed). Fast feed rgl/tq while open.
     function modeName(m) { return m === 0 ? "Normal" : m === 1 ? "Sport" : m === 2 ? "Eco" : m === 8 ? "Eco+" : (isNaN(m) ? "--" : "mode " + m) }
@@ -155,10 +170,13 @@ Item {
     }
     NdgCard {
         id: cPow; x: 482; y: 52; width: pg.width - 482; height: 262
-        title: pg.psrc === "motor" ? "Motor · drive / regen" : (!pg.packKw ? "Battery power ≈ motor" : (pg.charging ? "Battery power · charging" : "Battery power · out + / in −"))
+        title: pg.psrc === "motor" ? "Motor · drive / regen" : (pg.noPack ? "Battery power · not available on this car" : (pg.motorOnly ? "MOTOR power only · no battery data" : (pg.charging ? "Battery power · charging" : "Battery power · out + / in −")))
         NdgGauge { x: 0; y: -14; width: 400; height: 230; value: pg.gv; peak: pg.psrc === "motor" ? pg.peakM : pg.peak; regen: pg.regen
-                   src: ""
-                   foot: pg.psrc === "motor" ? ("peak drive " + pg.peakM.toFixed(0) + " kW  ·  peak regen " + (-pg.regen).toFixed(0) + " kW")
+                   src: ""; valueText: pg.noPack ? "--" : ""
+                   footColor: pg.motorOnly || pg.noPack ? "#D9A441" : "#A3A8AE"
+                   foot: pg.noPack ? "no battery V/A from this car · setting: battery only"
+                       : pg.motorOnly ? "motor only: climate, 12 V, heater not included"
+                       : pg.psrc === "motor" ? ("peak drive " + pg.peakM.toFixed(0) + " kW  ·  peak regen " + (-pg.regen).toFixed(0) + " kW")
                                              : ("peak out " + pg.peak.toFixed(0) + " kW  ·  peak in " + (-pg.peakIn).toFixed(0) + " kW") }
         // gauge footer per view (the maintainer): Battery = peak out / peak in; Motor = peak drive / peak regen (NdgGauge.foot)
         // Battery | Motor source switch (gauge + "last 2.5 min" graph)
@@ -197,7 +215,7 @@ Item {
             property real ytop: 20
             onPaint: {
                 var c = getContext("2d"); c.reset()
-                var W = width, H = height, n = pg.rCount, L = pg.histLen, i, v, G = 52, PW = W - G, T0 = 24, PH = H - T0 - 10
+                var W = width, H = height, n = pg.rCount, L = pg.histLen, i, v, G = 60, PW = W - G, T0 = 24, PH = H - T0 - 10
                 // y range: fitted to what is in view (always including 0), nice steps, labelled on the left
                 var hi = 0, lo = 0
                 var R = pg.psrc === "motor" ? pg.ringM : pg.ring
@@ -206,22 +224,37 @@ Item {
                 var st = pg.niceStep((hi - lo) * 1.1)
                 hi = Math.ceil(hi / st) * st; lo = Math.floor(lo / st) * st; if (hi === lo) hi = lo + st; ytop = hi
                 function yv(v) { return T0 + PH - (v - lo) / (hi - lo) * PH }
+                // Canvas fonts need a real family: HKMC_FONT_R is only a font substitution, which Context2D rejects ("font
+                // families specified are invalid") and then ignores the WHOLE font string (size too: 10 px labels). New HD2.1 = its regular face. 18 px labels;
+                // no "kW" over the axis any more (the caption line above the graph names the unit; at a real size the two collided).
                 c.fillStyle = "#141518"; c.fillRect(0, 0, W, H)
-                c.strokeStyle = "#2E3036"; c.lineWidth = 1; c.fillStyle = "#7C8087"; c.font = "19px HKMC_FONT_R"; c.textAlign = "right"
-                for (var g = lo; g <= hi + st / 2; g += st) { c.beginPath(); c.moveTo(G, yv(g)); c.lineTo(W, yv(g)); c.stroke(); c.fillText(pg.axisLabel(g), G - 7, yv(g) + 6) }
-                c.fillText("kW", G - 7, 16)
+                c.strokeStyle = "#2E3036"; c.lineWidth = 1; c.fillStyle = "#B4B9BF"; c.font = "18px 'New HD2.1', sans-serif"; c.textAlign = "right"
+                for (var g = lo; g <= hi + st / 2; g += st) { c.beginPath(); c.moveTo(G, yv(g)); c.lineTo(W, yv(g)); c.stroke(); c.fillText(pg.axisLabel(g), G - 8, yv(g) + 6) }
                 c.strokeStyle = "#555A61"; c.beginPath(); c.moveTo(G, yv(0)); c.lineTo(W, yv(0)); c.stroke()
                 if (n < 2) return
                 var dx = PW / (L - 1), x0 = G + (L - n) * dx
-                c.beginPath()
-                for (i = 0; i < n; i++) { var py = yv(R[(pg.rHead - n + i + L) % L]); if (i === 0) c.moveTo(x0, py); else c.lineTo(x0 + i * dx, py) }
-                c.strokeStyle = pg.psrc === "motor" ? "#4FA3F7" : "#5BD17A"; c.lineWidth = 2; c.stroke()
+                // below 0 kW = energy going INTO the battery (charging / regen): drawn in its own colour, with a light fill
+                // down to the 0 line; the segment that crosses 0 is split exactly at the crossing
+                var cPos = pg.psrc === "motor" ? "#4FA3F7" : "#5BD17A", cNeg = pg.negColor, y0 = yv(0)
+                c.lineWidth = 2.5
+                for (i = 1; i < n; i++) {
+                    var a = R[(pg.rHead - n + i - 1 + L) % L], b = R[(pg.rHead - n + i + L) % L], xa = x0 + (i - 1) * dx, xb = x0 + i * dx
+                    var parts = (a < 0) === (b < 0) ? [[xa, a, xb, b]] : (function () { var xc = xa + a / (a - b) * dx; return [[xa, a, xc, 0], [xc, 0, xb, b]] })()
+                    for (var k = 0; k < parts.length; k++) {
+                        var q = parts[k], neg = q[1] < 0 || q[3] < 0
+                        if (neg) {
+                            c.fillStyle = pg.negFill; c.beginPath(); c.moveTo(q[0], y0); c.lineTo(q[0], yv(q[1])); c.lineTo(q[2], yv(q[3])); c.lineTo(q[2], y0); c.closePath(); c.fill()
+                        }
+                        c.strokeStyle = neg ? cNeg : cPos; c.beginPath(); c.moveTo(q[0], yv(q[1])); c.lineTo(q[2], yv(q[3])); c.stroke()
+                    }
+                }
             }
         }
         Text { visible: pg.view === "time"; x: 476; y: 4; color: "#6B7077"; font.family: "HKMC_FONT_R"; font.pixelSize: 14
-               text: (pg.psrc === "motor" ? "motor kW · last 2.5 min · drive ↑ regen ↓" : "battery kW · last 2.5 min · out ↑ (use) · in ↓ (charge / regen)") }
-        Text { visible: pg.view === "time"; x: 426; y: 196; width: parent.width - 426; elide: Text.ElideRight; color: "#6B7077"; font.family: "HKMC_FONT_R"; font.pixelSize: 15
-               text: pg.hub && pg.hub.debug === false ? (pg.packKw ? (pg.fmtN(pg.hv("BATT_V"), 1) + " V × " + (isNaN(pg.hv("BATT_A")) ? "--" : pg.hv("BATT_A").toFixed(1)) + " A") : "battery voltage/current not available yet") : pg.packKw ? (pg.fmtN(pg.hv("BATT_V"), 1) + " V × " + (isNaN(pg.hv("BATT_A")) ? "--" : pg.hv("BATT_A").toFixed(1)) + " A · motor " + (isNaN(pg.motorKw) ? "--" : pg.motorKw.toFixed(0)) + " kW · " + pg.kwSrc)
+               text: (pg.psrc === "motor" ? "motor kW · last 2.5 min · drive ↑ · regen ↓ (violet)" : "battery kW · last 2.5 min · out ↑ (use) · in ↓ (violet: charge / regen)") }
+        Text { visible: pg.view === "time"; x: 426; y: 196; width: parent.width - 426; elide: Text.ElideRight; color: pg.motorOnly || pg.noPack ? "#D9A441" : "#6B7077"; font.family: "HKMC_FONT_R"; font.pixelSize: 15
+               text: pg.hub && pg.hub.debug === false ? (pg.packKw ? (pg.fmtN(pg.hv("BATT_V"), 1) + " V × " + (isNaN(pg.hv("BATT_A")) ? "--" : pg.hv("BATT_A").toFixed(1)) + " A")
+                                                                   : (pg.motorOnly ? "shown: motor power only (this car's battery voltage/current is not read); setting on the Android Auto page" : "battery voltage/current not available on this car")) : pg.packKw ? (pg.fmtN(pg.hv("BATT_V"), 1) + " V × " + (isNaN(pg.hv("BATT_A")) ? "--" : pg.hv("BATT_A").toFixed(1)) + " A · motor " + (isNaN(pg.motorKw) ? "--" : pg.motorKw.toFixed(0)) + " kW · " + pg.kwSrc)
                                  : pg.kwSrc + " (pack V/A not decoded yet)" }
         // charging curve: measured kW (battery side) per 0.5 % SoC vs EVKX x0.95 (DC) or the 10.5 kW OBC x0.9 (AC)
         Canvas {
@@ -230,7 +263,7 @@ Item {
             x: 420; y: 6; width: parent.width - 420; height: 186
             onPaint: {
                 var c = getContext("2d"); c.reset()
-                var W = width, H = height, P = pg.chg.P || [], pk = pg.chg.PK || 0, i, G = 52, T0 = 24, B = 22, PW = W - G, PH = H - T0 - B
+                var W = width, H = height, P = pg.chg.P || [], pk = pg.chg.PK || 0, i, G = 60, T0 = 24, B = 24, PW = W - G, PH = H - T0 - B
                 var dc = pk > 15 || pg.chgType === 2 || (P.length === 0 && pg.chgType !== 1)
                 // y range: fitted to the measured curve and, when shown, the reference; nice steps, labelled
                 var top = 0; for (i = 0; i < P.length; i++) if (P[i][1] > top) top = P[i][1]
@@ -240,12 +273,11 @@ Item {
                 function xs(s) { return G + s / 100 * PW }
                 function yv(v) { return T0 + PH - Math.min(v, ymax) / ymax * PH }
                 c.fillStyle = "#141518"; c.fillRect(0, 0, W, H)
-                c.strokeStyle = "#2E3036"; c.lineWidth = 1; c.fillStyle = "#7C8087"; c.font = "19px HKMC_FONT_R"
+                c.strokeStyle = "#2E3036"; c.lineWidth = 1; c.fillStyle = "#B4B9BF"; c.font = "18px 'New HD2.1', sans-serif"
                 c.textAlign = "right"
-                for (var g = 0; g <= ymax + gs / 2; g += gs) { c.beginPath(); c.moveTo(G, yv(g)); c.lineTo(W, yv(g)); c.stroke(); c.fillText(pg.axisLabel(g), G - 7, yv(g) + 6) }
-                c.fillText("kW", G - 7, 16)
+                for (var g = 0; g <= ymax + gs / 2; g += gs) { c.beginPath(); c.moveTo(G, yv(g)); c.lineTo(W, yv(g)); c.stroke(); c.fillText(pg.axisLabel(g), G - 8, yv(g) + 6) }
                 c.textAlign = "center"
-                for (var s = 0; s <= 100; s += 20) { c.beginPath(); c.moveTo(xs(s), T0); c.lineTo(xs(s), T0 + PH); c.stroke(); c.fillText(s + "%", Math.min(Math.max(xs(s), G + 14), W - 16), H - 3) }
+                for (var s = 0; s <= 100; s += 20) { c.beginPath(); c.moveTo(xs(s), T0); c.lineTo(xs(s), T0 + PH); c.stroke(); c.fillText(s + "%", Math.min(Math.max(xs(s), G + 18), W - 24), H - 3) }
                 // reference: dotted (even SoC % only = cheap dashes; Qt 5.4 has no setLineDash)
                 c.strokeStyle = "#E8A23A"; c.lineWidth = 2
                 if (pg.showRef) for (i = 0; i < 100; i += 2) {

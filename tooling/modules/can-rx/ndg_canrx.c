@@ -2,25 +2,36 @@
  * (receive-only use approved by the maintainer).
  *
  * POLICY / AUDIT PROPERTY: never transmit, never change interface state. The CAN sockets are only ever passed to
- * socket(), ioctl(SIOCGIFINDEX) (a read-only lookup), bind(), select(), recv() and close(). There is NO write(),
- * send(), sendto() or sendmsg() on any CAN socket, and NO link-changing ioctl. (write() exists in the static binary
- * only through stdio for the JSON / capture / recording FILES.) Same receive path the vendor's AppHomeScreen uses.
+ * socket(), ioctl(SIOCGIFINDEX) (a read-only lookup), setsockopt(CAN_RAW_FD_FRAMES) (lets this socket RECEIVE CAN FD
+ * frames; a per-socket receive option, the interface is untouched), bind(), select(), recv() and close(). There is NO
+ * write(), send(), sendto() or sendmsg() on any CAN socket, and NO link-changing ioctl. (write() exists in the static
+ * binary only through stdio for the JSON / capture / recording FILES.) Same receive path the vendor's AppHomeScreen uses.
  * Re-check with: objdump -d bin/ndg_canrx | see build_ndg_canrx.sh (audit section).
  *
+ * BUSES: every CAN interface in /sys/class/net (type 280 = ARPHRD_CAN; canN by name if the type can't be read), up to
+ *   NBUS 8. canN keeps index N; other names (vcan, slcan ...) get a free index from 2 up. Only the interfaces named can0
+ *   and can1 at index 0 and 1 are DECODED; every bus is recorded and shown in the explorer. A recording names its buses
+ *   in a "# ndg_canrx buses: 0=can0 1=can1 ..." line, which --replay reads back. CAN FD frames are received (data up to
+ *   64 bytes, "F<len>" in the capture/recording format); the decoders only look at frames of up to 8 bytes.
+ *   Every 5 min (NDG_BUSSUM_MS; the first after 10 s) one line per bus goes to stderr and the recording:
+ *   "bus N name: x frames/s, n IDs, FD yes|no, max payload n B (...)".
+ *
  * Usage:
- *   ndg_canrx <state_json> <capture_file|-> <capture_seconds>    live: listen on EVERY /sys/class/net/canN (N 0..3)
+ *   ndg_canrx <state_json> <capture_file|-> <capture_seconds>    live: listen on every CAN interface (see BUSES)
  *                                                                (payload.sh passes "- 0": the always-on recording below
  * replaced the separate 90 s can_capture.txt)
  *   ndg_canrx --replay <capture_file> <state_json>               offline: decode a capture in one go (host tests)
  *   ndg_canrx --replay-live <capture_file> <state_json> [loops]  paced replay (real time, loops, 0 = forever) through
  *                                                                the SAME live path: explorer JSON + recording (VM/UI tests)
  *   ndg_canrx --dump-db                                          print the compiled-in candidate DB as JSON
- *   - capture: every frame for the first N seconds -> "<t_ms> <if> <id> <len> <hex bytes>" (ID %03X, or %08X if 29-bit)
- *   - state:   rewritten ~2x/s (tmp + rename), see JSON below.
+ *   - capture: every frame for the first N seconds -> "<t_ms> <if> <id> <len> <hex bytes>" (ID %03X, or %08X if 29-bit;
+ *     len "F<n>" for a CAN FD frame)
+ *   - state:   rewritten 4x/s (tmp + rename), see JSON below. SIGTERM / SIGINT: the recording is flushed and closed.
  *
  * FILES (tmpfs; paths overridable by env NDG_CANALL / NDG_CANDB / NDG_CANREC / NDG_SRCCONF):
- *   /tmp/.ndg_canall.json  CAN Explorer live table, ~2x/s:
- *       {"T":ms,"DBV":n,"NB":[can0_ids,can1_ids],"REC":{..},"R":[[bus,"ID",dlc,count,rate_hz,age_ms,"HEX",chg_mask,
+ *   /tmp/.ndg_canall.json  CAN Explorer live table, ~4x/s:
+ *       {"T":ms,"DBV":n,"NB":[ids per bus x8],"BUSES":"can0,can1","BN":[bus names x8],"BF":[frames x8],"FDN":[FD frames x8],
+ *        "ML":[max payload x8],"CAR":{..},"REC":{..,"idle":0|1,..},"R":[[bus,"ID",dlc,count,rate_hz,age_ms,"HEX",chg_mask,
  *        lastchange_ms,"best label","H|M|L",conflict,[decoded values in DB signal order, null = invalid]],...]}
  *       chg_mask bit k = data[k] changed in the last 2 s.
  *   /tmp/.ndg_candb.json   candidates for every ID seen so far (rewritten when a new ID appears; DBV increments):
@@ -30,7 +41,14 @@
  *       first line (must be under /media/ or /mnt/ = the USB stick). payload.sh writes it AT PLUG TIME (always-on recording,
  *): <USB>/recordings/can/<ts>/can_all.log. Format = capture format ("<t_ms> canN <ID> <dlc> <bytes>"), t_ms since the
  *       recording started (so --replay reads recordings; '#' lines are comments). Rotates to <path>.1, .2 ... at 50 MB.
- *       Removing the flag stops it.
+ *       Removing the flag stops it. Frames are held in memory for NDG_RECHOLD_MS (2 s) before they are written, so that
+ *       PRIVACY can reach back: with LOG_RAW=0 (env NDG_LOG_RAW, payload.sh passes the stick setting) the data bytes of
+ *       0x515-0x517 (vehicle identifier text) and of every frame that carries VIN-shaped text (17 VIN characters with
+ *       >= 2 letters, >= 4 digits, >= 5 distinct characters and 4 digits at the end, also split over consecutive frames
+ *       of one ID, after an ISO-TP header byte or byte-reversed) are written as 00, that ID's from then on too.
+ *       The write rate is measured per NDG_RECWIN_MS window (60 s): a window without frames is logged as "bus idle"
+ *       (REC.idle 1) and the rate line goes to stderr every 10 windows. The file and its directory are fsync'd at
+ *       open and the file every 10 s (Oldcustard's fix: a drive's recording was lost at power-off).
  *   /tmp/.ndg_canrec.pause PAUSE flag (hub Explorer > Recording > Pause, tap 41; Resume = tap 40 removes it): while it
  *       exists the file is closed and frames are not written; t_ms keeps counting from the original start so the gap is
  *       visible. payload.sh removes it at every plug, so every plug records again.
@@ -50,14 +68,16 @@
  *   2D   = onCAN_data_received2D   (CR_/CF_ names, EV-gateway IDs 0x5xx/0x1xx)   <- Inster (confirmed on-car)
  *   3DL  = onCAN_data_received3DLow
  *   3DH  = onCAN_data_received3DHigh (VCU_/MCU_/DATC_ names; IDs 0x2xx/0x3xx + 29-bit aliases like 0x9425003)
- * We decode every family and report which one fed each value. IDs that mean different things in different families
- * (0x1AB) are only decoded once the family is known from family-unique marker IDs (FAM in the JSON).
+ * Every decode is GATED by the car's family (FAM from family-unique marker IDs; optCanDB from /tmp/.ndg_car.conf while
+ * no marker has been seen): 2D-only IDs (and the Inster's can0/can1 extras) need 2D, the C-CAN chassis/ADAS layouts
+ * 2D or 3DLow, 3DLow IDs 3DLow, 3DHigh IDs 3DHigh. A frame that arrives before the family is known is HELD (its latest
+ * bytes stay in the store) and decoded, in arrival order with its own timestamp, as soon as the family is known.
  * can1 extras + capacity/12 V SoC/energy counters: CAN-INVENTORY.md. Explorer signals: candb_gen.h (gen_candb.py).
  * Frame data: u = data[0..7] little-endian u64 (exactly how the vendor assembles it, then shifts/masks).
  *
  * State JSON: {"T":ms,"IDS":n,"FAM":"2D|3DL|3DH|?","FAMN":[n2D,n3DL,n3DH],"CAR":"Inster/2D|Ioniq 5/3DHigh|unknown",
  *        "CARFAM":"2D|3DL|3DH|?","CARCODE":"AX","CANDB":"2D|3DL|3DH|?","CARQ":"how it was decided",
- *        "SRCSEL":{..},"KW":x,"KW_OK":0|1,"KW_SRC":"..","KW_AGE":ms,
+ *        "SRCSEL":{..},"FAST_SRC":"fast|slow|none","FAST_SEEN":0|1,"KW":x,"KW_OK":0|1,"KW_SRC":"..","KW_AGE":ms,
  *        <field>... , "F":{"if:id":"hex",...}}
  * <field>_OK = 1 once the value has been decoded since start (frames are on-change); <field>_AGE = ms since.
  * Battery keys (d, can-rx/FIELDS.md): BATT_KW (+ discharge / - charge), BATT_V, BATT_A, BT_MIN, BT_MAX, BT_INLET,
@@ -69,6 +89,9 @@
  * seen; "TH" = 2 s cycling history strings (see th_sample()). Drive controls: REGEN_LVL (can1 0x202 B2>>4: 1-3, 4 = i-PEDAL,
  * 15 = Smart Cruise / not ready), DRIVE_MODE (can0 0x15D B7>>4 or the 0x05B event: 0 Normal 1 Sport 2 Eco 8 Eco+), MOTOR_NM
  * (can1 0x201 B3B4 signed x0.1).
+ * USM settings echoes (U_*, can0, 2D only; candb_ours.tsv "USM echo" rows): the car's echo of each settings-menu
+ * toggle, raw codes. 3D-High extras: CDOOR (charge door 0x3AA, beckershoff), BT_MIN from 0x2FC B2, and on the EV6 BT_MAX
+ * from 0x2FC B3 plus coolant pump / inlet / return from 0x364 (ultragain's issue).
  */
 #include <stdio.h>
 #include <stdarg.h>
@@ -81,6 +104,11 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#define sig_t libc_sig_t   /* glibc's BSD sig_t would clash with the candb signal table type */
+#include <signal.h>
+#undef sig_t
+#include <fcntl.h>
+#include <libgen.h>
 #include <dirent.h>
 #include <net/if.h>
 #include <sys/ioctl.h>
@@ -92,7 +120,9 @@
 
 /* ---------------------------------------------------------------- clock (replay mode drives a virtual clock) */
 static long vclock = -1;
+static long tover = -1;   /* time override: a held frame is decoded at the time it arrived (flush_held) */
 static long now_ms(void){
+  if (tover >= 0) return tover;
   if (vclock >= 0) return vclock;
   struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec*1000L+t.tv_nsec/1000000; }
 
@@ -112,13 +142,21 @@ enum { KW, LDCW, ACW, PTCW, CLIMW, DATCW, BATW, HEATW, SOC, DTE, DTEC, SPD, SPDU
        /* e (thermal-power): power accounting, A/C compressor speed, battery coolant pump + temperatures (FIELDS.md) */
        OTHER_KW, DLOSS_KW, AC_RPM, AC_ON, PTC_ON, COOL_ACT, COOL_T1, COOL_T2,
        /* e: drive controls (drive-controls agent's analysis, dev/features/drive-controls/README.md) */
-       REGEN_LVL, DRIVE_MODE, MOTOR_NM, NFLD };
+       REGEN_LVL, DRIVE_MODE, MOTOR_NM,
+       /* USM settings echoes (can0, 2D): raw codes of the car's echo of each settings-menu toggle (candb_ours.tsv) */
+       U_AUTOLOCK, U_AUTOUNLOCK, U_HLDELAY, U_TURN1T, U_RWIPER, U_WCHG, U_ROA, U_RWINDOW, U_HBA, U_AMB_BRT, U_AMB_DIM,
+       U_AMB_DM, U_PDW, U_RVM, U_CLU_WELSND, U_CLU_WIPER, U_CLU_ICY, U_CLU_DM, U_CLU_THEME, U_WASHREC, U_DEHUM, U_DEFOG,
+       /* f: 3D-High charge-door state (beckershoff cad1471; Fidel10 car-validated on a 2021 Ioniq 5 Gen5W 260128) */
+       CDOOR, NFLD };
 #define FIRST_NULLKEY BATT_KW
 static const char *fname[NFLD] = { "KW","LDCW","ACW","PTCW","CLIMW","DATCW","BATW","HEATW","SOC","DTE","DTEC",
   "SPD","SPDU","ODO","WFL","WFR","WRL","WRR","AMB","GEAR","SCUPOS","CHG","CHGQ","RTIME","RTIMEQ","TSOC","TSOCQ",
   "ACW1","PTCW1","CAPWH","V12SOC","BMSSOC","SPD1","SPDU1","DTE1","ODO1","TSR","EMOT","EGEN","ECLIM","ELDC","EHEAT","PCST","PCACT","PCIND",
   "BATT_KW","BATT_V","BATT_A","BT_MIN","BT_MAX","BT_INLET","BT_OUTLET","BT_HEATER","BT_CHILLER","BT_CHILLW","CV_MIN","CV_MAX",
-  "KW1","DRV_ONLY","OTHER_KW","DLOSS_KW","AC_RPM","AC_ON","PTC_ON","COOL_ACT","COOL_T1","COOL_T2","REGEN_LVL","DRIVE_MODE","MOTOR_NM" };
+  "KW1","DRV_ONLY","OTHER_KW","DLOSS_KW","AC_RPM","AC_ON","PTC_ON","COOL_ACT","COOL_T1","COOL_T2","REGEN_LVL","DRIVE_MODE","MOTOR_NM",
+  "U_AUTOLOCK","U_AUTOUNLOCK","U_HLDELAY","U_TURN1T","U_RWIPER","U_WCHG","U_ROA","U_RWINDOW","U_HBA","U_AMB_BRT","U_AMB_DIM",
+  "U_AMB_DM","U_PDW","U_RVM","U_CLU_WELSND","U_CLU_WIPER","U_CLU_ICY","U_CLU_DM","U_CLU_THEME","U_WASHREC","U_DEHUM","U_DEFOG",
+  "CDOOR" };
 static double fv[NFLD]; static long ft[NFLD]; static const char *fsrc[NFLD]; static int fset[NFLD];
 static void put(int f, double v, const char *src){ fv[f]=v; ft[f]=now_ms(); fsrc[f]=src; fset[f]=1; }
 static int ok(int f){ return fset[f]; }
@@ -182,10 +220,12 @@ static int candb_fam(void){
   if (strstr(c,"3") && (strstr(c,"Low") || strstr(c,"low") || strstr(c,"L"))) return 1;
   return -1; }
 static const char *car_model(const char *code){
-  static const char *map[][2]={{"AX","Inster"},{"NE","Ioniq 5"},{"CE","Ioniq 6"},{"CV","EV6"},{"JW","GV60"},{"MV","EV9"},
+  static const char *map[][2]={{"AX","Inster"},{"NE","Ioniq 5"},{"CE","Ioniq 6"},{"CV","EV6"},{"CV1","EV6"},{"JW","GV60"},{"MV","EV9"},
     {"ME","Ioniq 9"},{"SX2","Kona EV"},{"OS","Kona EV"},{"SG2","Niro EV"},{"DE","Niro EV"},{"AE","Ioniq"}};
   for (size_t i=0;i<sizeof map/sizeof map[0];i++) if (!strcmp(code,map[i][0])) return map[i][1];
   return NULL; }
+/* the Kia EV6 (car-type code CV, or CV1 as an EV6 reported it in ultragain's issue): gates its 3D-High extras */
+static int car_ev6(void){ return !strcmp(car_code,"CV") || !strcmp(car_code,"CV1"); }
 static const char *famlong(int f){ return f==0?"2D":f==1?"3DLow":f==2?"3DHigh":"?"; }
 /* CAR decision: frames first (what is really on the bus), optCanDB to confirm; if both are known and DISAGREE the car is
  * "unknown" (nothing actionable is shown). Name from the MICOM car-type code, "car <code>" if the code is unmapped,
@@ -219,11 +259,21 @@ static const char *p_fast = "/tmp/.ndg_fast.json";
 static struct { double steer, w[4], lat, lon, yaw, spd; int ok_s, ok_w, ok_e, ok_v; int ap, brk, ok_ap, ok_brk, prnd, ok_prnd; } F;
 static void fast_power(FILE *o);
 static void other_sample(void); static void th_sample(void); static void th_json(FILE *o);
+/* "fs" / FAST_SRC: "fast" while a 10 Hz can1 value is fresh (speed 0x4F1, pack 0x595 or motor 0x524, < 3 s old), "slow"
+   when only the on-change can0 values (speed, kW, SoC) are there, "none" before any. FAST_SEEN = a fast frame was ever
+   decoded (the hub's "fast CAN data not detected on this car" note). Not fast: the speed comes from the slow SPD (mph
+   converted) and the wheel speeds from the 2D 0x130 frame, so the Speed page still moves on a car without the can1 mirror. */
+static int fast_seen;
+static const char *fast_src(void);
 static void write_fast(void){
   char tmp[300]; snprintf(tmp,sizeof tmp,"%s.tmp",p_fast); FILE *o=fopen(tmp,"w"); if (!o) return;
-  fprintf(o,"{\"T\":%ld,\"steer\":%.1f,\"sok\":%d,\"w\":[%.2f,%.2f,%.2f,%.2f],\"wok\":%d,\"lat\":%.2f,\"lon\":%.2f,\"yaw\":%.2f,\"eok\":%d,\"spd\":%.1f,"
+  const char *fs = fast_src(); double spd = F.spd, w[4] = {F.w[0],F.w[1],F.w[2],F.w[3]}; int wok = F.ok_w;
+  if (strcmp(fs,"fast")){
+    if (fset[SPD]){ spd = fv[SPD]; if (fset[SPDU] && fv[SPDU] == 1.0) spd *= 1.609344; }    /* SPDU 1 = mph */
+    if (!wok && fset[WFL] && fset[WFR] && fset[WRL] && fset[WRR]){ w[0]=fv[WFL]; w[1]=fv[WFR]; w[2]=fv[WRL]; w[3]=fv[WRR]; wok=1; } }
+  fprintf(o,"{\"T\":%ld,\"fs\":\"%s\",\"steer\":%.1f,\"sok\":%d,\"w\":[%.2f,%.2f,%.2f,%.2f],\"wok\":%d,\"lat\":%.2f,\"lon\":%.2f,\"yaw\":%.2f,\"eok\":%d,\"spd\":%.1f,"
             "\"acc\":%d,\"acc_main\":%d,\"vset\":%d,\"gap\":%d,\"obj\":%d,\"dist\":%.1f,\"rel\":%.1f,\"olat\":%.1f,\"lfa\":%d,\"lkastq\":%.2f,\"drvtq\":%.2f,\"ldwl\":%d,\"ldwr\":%d,\"phase\":%d,\"p\":",
-          now_ms(), F.steer, F.ok_s, F.w[0],F.w[1],F.w[2],F.w[3],F.ok_w,F.lat,F.lon,F.yaw,F.ok_e,F.spd,
+          now_ms(), fs, F.steer, F.ok_s, w[0],w[1],w[2],w[3],wok,F.lat,F.lon,F.yaw,F.ok_e,spd,
           A.acc_mode,A.acc_main,A.vset,A.gap,A.obj,A.obj?A.objdist:0.0,A.obj?A.objrel*3.6:0.0,A.obj?A.objlat:0.0,A.act,A.lkastq,A.drvtq,A.ldwl,A.ldwr,A.vsmw);
   fast_power(o); fputs("}\n",o);
   fclose(o); rename(tmp,p_fast); }
@@ -289,6 +339,7 @@ static void chg_sample(void);
 static int s10(unsigned v){ return v > 0x1ff ? (int)v - 0x400 : (int)v; }
 #define B(n) ((unsigned)((u >> (8*(n))) & 0xff))
 
+<<<<<<< HEAD
 /* ---------------------------------------------------------------- 240710 (Ioniq 5 AU, NE, 3D-High) overrides */
 static void decode_240710(int ifi, uint32_t id, const uint8_t *d, int len, uint64_t u){
   if (ifi != 0) return;
@@ -333,89 +384,136 @@ static void decode(int ifi, uint32_t id, int eff, const uint8_t *d, int len){
   unsigned v;
   if (fw240710 && !eff) decode_240710(ifi, id, d, len, u);
   /* ======================= can1 (I-CAN mirror, 10 Hz) - our decodes, CAN-INVENTORY.md s2/s5 ======================= */
+=======
+/* ---------------------------------------------------------------- held frames (family not known yet)
+ * A frame whose decode depends on the family is HELD while neither the frames nor optCanDB tell the family: the ID is
+ * flagged here and its latest bytes stay in the store; flush_held() decodes it once the family is known. */
+static unsigned char held[2][2048]; static int nheld;
+static void hold(int b, uint32_t id){ if (b >= 0 && b < 2 && id < 0x800 && !held[b][id]){ held[b][id] = 1; nheld++; } }
+static void flush_held(void);
+
+/* 3D-High battery conditioning (ultragain's issue, Kia EV6): 0x25D d5>>6 == 2 = conditioning ARMED (not heating);
+   heating = heater power 0x25D d2 > 0, or the indicator 0x2AD d1 bits 4-5 == 1. PCST as on the Inster: 0 idle, 1 armed,
+   2 heating. */
+static int h3_seen, h3_armed, h3_heat, h3_ind = -1;
+static void pcst_3dh(const char *src){
+  if (!h3_seen) return;
+  put(PCST, (h3_heat || h3_ind == 1) ? 2 : h3_armed ? 1 : 0, src); }
+
+/* ---------------------------------------------------------------- the decoder
+ * fam = family from the frames (optCanDB while no marker was seen). Each block below says which family it needs. */
+static void decode_frame(int ifi, uint32_t id, int eff, const uint8_t *d, int len){
+  uint64_t u=0; for (int k=0;k<8;k++) u |= (uint64_t)(k<len?d[k]:0) << (8*k);
+  int fam = family(); if (fam < 0) fam = candb_fam();
+  unsigned v;
+#define NEED(cond) do { if (fam < 0){ hold(ifi,id); return; } if (!(cond)) return; } while (0)
+
+  /* ======================= can1 (I-CAN mirror, 10 Hz) - our decodes, CAN-INVENTORY.md s2/s5 =======================
+   * fam == 0: the Inster's own can1 layouts. fam < 2: the opendbc C-CAN chassis / ADAS layouts (2D and 3DLow cars). */
+>>>>>>> upstream/develop
   if (ifi == 1 && !eff) switch (id) {
-  case 0x5F5: put(ACW1, B(2)*40, "can1:5F5"); return;                  /* E-compressor power, r=0.998 vs 0x56A (Med) */
-  case 0x5F6: put(PTCW1, B(7)*40, "can1:5F6");                         /* PTC heater power, r=0.994 vs 0x56B (Med) */
+  case 0x5F5: NEED(fam == 0); put(ACW1, B(2)*40, "can1:5F5"); return;  /* E-compressor power, r=0.998 vs 0x56A (Med) */
+  case 0x5F6: NEED(fam == 0); put(PTCW1, B(7)*40, "can1:5F6");         /* PTC heater power, r=0.994 vs 0x56B (Med) */
               put(AC_RPM, B(0) | (B(1)<<8), "can1:5F6"); return;       /* A/C compressor speed rpm: 800 idle-on (~200 W) .. 2190 at 1.1 kW,
                                                                           0 exactly when 0x5F5 A/C power is 0 (r=0.94; FIELDS.md) */
-  case 0x202: if (len < 3) return; v = B(2)>>4;                       /* regen level 1-3, 4 = i-PEDAL, 15 = Smart Cruise / not READY */
+  case 0x202: NEED(fam == 0); if (len < 3) return; v = B(2)>>4;       /* regen level 1-3, 4 = i-PEDAL, 15 = Smart Cruise / not READY */
     put(REGEN_LVL, v, "can1:202"); return;                              /* (15 is published as-is; drive-controls README) */
   /* N Sound inputs (fast feed only; features/drive-controls/README.md): accelerator raw (0 foot off .. ~127 seen at full
-     load, Low-Med) and TCS13 DriverBraking (opendbc, Med). break, not return: anything that handled these IDs before still does. */
-  case 0x200: if (len >= 5){ F.ap = B(4); F.ok_ap = 1; } break;
-  case 0x394: if (len >= 7){ F.brk = (B(6) >> 7) & 1; F.ok_brk = 1; } break;
+     load, Low-Med) and TCS13 DriverBraking (opendbc, Med). */
+  case 0x200: NEED(fam == 0); if (len >= 5){ F.ap = B(4); F.ok_ap = 1; } return;
+  case 0x394: NEED(fam < 2); if (len >= 7){ F.brk = (B(6) >> 7) & 1; F.ok_brk = 1; } return;
   /* gear selector (THEORY from the drive: B2 high nibble 1 = P, 2 = R, 0 = D every time the car moved; N not
      caught, 3 by the pattern). Fast feed only, for N Sound's gear reaction. */
-  case 0x490: if (len >= 3){ F.prnd = B(2) >> 4; F.ok_prnd = 1; } break;
-  case 0x201: if (len < 5) return;                                      /* motor torque, signed LE x0.1 "Nm" (scale assumed), - = regen */
+  case 0x490: NEED(fam == 0); if (len >= 3){ F.prnd = B(2) >> 4; F.ok_prnd = 1; } return;
+  case 0x201: NEED(fam == 0); if (len < 5) return;                      /* motor torque, signed LE x0.1 "Nm" (scale assumed), - = regen */
     put(MOTOR_NM, (int16_t)(B(3) | (B(4)<<8)) * 0.1, "can1:201"); return;
-  case 0x4DE: if (len < 3) return;                                      /* on change. B0 = battery coolant pump command (raw; LDC load
+  case 0x4DE: NEED(fam == 0); if (len < 3) return;                      /* on change. B0 = battery coolant pump command (raw; LDC load
                                                                           +85 W at 145, +33 W at 104 = cube law -> a pump), B1/B2 =
                                                                           == 0x598 B6 / 0x595 B0 coolant degC, B6 == 0x4E2 B7 */
     put(COOL_ACT, B(0), "can1:4DE"); put(COOL_T1, (int8_t)B(1), "can1:4DE"); put(COOL_T2, (int8_t)B(2), "can1:4DE"); return;
-  case 0x594: put(BMSSOC, B(5)*0.5, "can1:594"); return;               /* BMS1 CR_Bms_Soc_Pc, x0.5 INFERRED */
-  case 0x420: A.ok=1; A.acc_main=u&1; A.info=(u>>1)&7; A.vset=(u>>8)&0xff; A.obj=(u>>16)&1; A.alert=(u>>17)&3; A.gap=(u>>19)&7;
+  case 0x594: NEED(fam == 0); put(BMSSOC, B(5)*0.5, "can1:594"); return; /* BMS1 CR_Bms_Soc_Pc, x0.5 INFERRED */
+  case 0x420: NEED(fam < 2); A.ok=1; A.acc_main=u&1; A.info=(u>>1)&7; A.vset=(u>>8)&0xff; A.obj=(u>>16)&1; A.alert=(u>>17)&3; A.gap=(u>>19)&7;
               A.objst=(u>>22)&3; A.objdist=((u>>33)&0x7ff)*0.1; A.objrel=((u>>44)&0xfff)*0.1-170.0; A.objlat=((u>>24)&0x1ff)*0.1-20.0;   /* m, m/s, m */ adas_diff(); return;   /* SCC11 */
-  case 0x421: A.vsmw=(u>>4)&3; A.acc_mode=(u>>13)&3; A.stopreq=(u>>15)&1; adas_diff(); return;                             /* SCC12 */
-  case 0x340: A.ldws=(u>>2)&15; A.syswarn=(u>>6)&15; A.ldwl=(u>>10)&3; A.ldwr=(u>>12)&3; A.hba=(u>>14)&1; A.fcwreq=(u>>15)&1;
+  case 0x421: NEED(fam < 2); A.vsmw=(u>>4)&3; A.acc_mode=(u>>13)&3; A.stopreq=(u>>15)&1; adas_diff(); return;              /* SCC12 */
+  case 0x340: NEED(fam < 2); A.ldws=(u>>2)&15; A.syswarn=(u>>6)&15; A.ldwl=(u>>10)&3; A.ldwr=(u>>12)&3; A.hba=(u>>14)&1; A.fcwreq=(u>>15)&1;
               A.lkastq=((u>>16)&0x7ff)*0.0078125-8.0; A.act=(u>>27)&1; A.toiflt=(u>>28)&1; adas_diff(); return;          /* LKAS11 */
-  case 0x251: A.drvtq=(u&0x7ff)*0.0078125-8.0; A.mdpstoi=(u>>13)&1; return;                                                /* MDPS12 */
-  case 0x2B0: F.steer=(int16_t)(u&0xffff)*0.1; F.ok_s=1; return;                                                          /* SAS11 angle, +left */
-  case 0x386: for (int k=0;k<4;k++) F.w[k]=((u>>(16*k))&0x3fff)*0.03125; F.ok_w=1; return;                                /* WHL_SPD11 FL FR RL RR */
-  case 0x220: F.lat=(u&0x7ff)*0.01-10.23; F.lon=((u>>13)&0x7ff)*0.01-10.23; F.yaw=((u>>40)&0x1fff)*0.01-40.95; F.ok_e=1; return;  /* ESP12 */
-  case 0x38D: for (int k=0;k<8;k++) A.fca[k]=d[k]; A.fca_ok=1; adas_diff(); return;                                        /* FCA11 raw */
-  case 0x4F1: A.crsw=u&7; A.crmain=(u>>3)&1;
-              F.spd=((unsigned)(u>>8)&0x1ff)*0.5; F.ok_v=1;
+  case 0x251: NEED(fam < 2); A.drvtq=(u&0x7ff)*0.0078125-8.0; A.mdpstoi=(u>>13)&1; return;                                 /* MDPS12 */
+  case 0x2B0: NEED(fam < 2); F.steer=(int16_t)(u&0xffff)*0.1; F.ok_s=1; return;                                           /* SAS11 angle, +left */
+  case 0x386: NEED(fam < 2); for (int k=0;k<4;k++) F.w[k]=((u>>(16*k))&0x3fff)*0.03125; F.ok_w=1; return;                 /* WHL_SPD11 FL FR RL RR */
+  case 0x220: NEED(fam < 2); F.lat=(u&0x7ff)*0.01-10.23; F.lon=((u>>13)&0x7ff)*0.01-10.23; F.yaw=((u>>40)&0x1fff)*0.01-40.95; F.ok_e=1; return;  /* ESP12 */
+  case 0x38D: NEED(fam < 2); for (int k=0;k<8;k++) A.fca[k]=d[k]; A.fca_ok=1; adas_diff(); return;                         /* FCA11 raw */
+  case 0x4F1: NEED(fam < 2); A.crsw=u&7; A.crmain=(u>>3)&1;
+              F.spd=((unsigned)(u>>8)&0x1ff)*0.5; F.ok_v=1; fast_seen=1;
               put(SPD1, ((unsigned)(u>>8)&0x1ff)*0.5, "can1:4F1");     /* CLU11 CF_Clu_Vanz (opendbc layout, fits) */
               put(SPDU1, (u>>17)&1, "can1:4F1"); return;
-  case 0x50C: put(DTE1, (u>>24)&0x3ff, "can1:50C"); return;            /* CLU13 CF_Clu_DTE (opendbc, == 0x56A B7) */
-  case 0x5B0: v = u & 0xffffff; if (v != 0xffffff) put(ODO1, v*0.1, "can1:5B0"); return;  /* CLU12 odometer */
-  case 0x53E: put(TSR, (u>>16)&0xff, "can1:53E"); return;              /* LKAS12 CF_Lkas_TsrSpeed_Display_Clu */
+  case 0x50C: NEED(fam < 2); put(DTE1, (u>>24)&0x3ff, "can1:50C"); return;  /* CLU13 CF_Clu_DTE (opendbc, == 0x56A B7) */
+  case 0x5B0: NEED(fam < 2); v = u & 0xffffff; if (v != 0xffffff) put(ODO1, v*0.1, "can1:5B0"); return;  /* CLU12 odometer */
+  case 0x53E: NEED(fam < 2); put(TSR, (u>>16)&0xff, "can1:53E"); return;    /* LKAS12 CF_Lkas_TsrSpeed_Display_Clu */
   /* preconditioning (on-car, one full cycle; PRECONDITIONING.md s4.1). 10 Hz, unlike the can0 0x55E/0x57E. */
-  case 0x4E2: v = B(7);                                                /* 0x06 idle -> 0x19 armed (nav to charger) -> 0x59 heating */
+  case 0x4E2: NEED(fam == 0); v = B(7);                                /* 0x06 idle -> 0x19 armed (nav to charger) -> 0x59 heating */
               put(PCST, (v & 0x40) ? 2 : ((v & 0x18) == 0x18 ? 1 : 0), "can1:4E2"); return;
-  case 0x599: put(PCACT, (B(0)>>2)&1, "can1:599"); return;             /* B0 bit2: 1 exactly while the battery heater ran */
+  case 0x599: NEED(fam == 0); put(PCACT, (B(0)>>2)&1, "can1:599"); return;  /* B0 bit2: 1 exactly while the battery heater ran */
   /* ---- battery (d, FIELDS.md). All fitted on the 63-min evening drive + a 90 s AC-charging capture. ---- */
-  case 0x595: if (len < 8) return;                                      /* BMS fast, ~6 Hz */
+  case 0x595: NEED(fam == 0); if (len < 8) return;                      /* BMS fast, ~6 Hz */
     { unsigned vr = B(6) | (B(7)<<8); int ar = (int16_t)(B(4) | (B(5)<<8));
       if (vr == 0 || vr == 0xffff) return;                              /* never seen; treated as invalid */
       double V = vr*0.1, I = ar*0.1;                                    /* V x0.1 (== 0x524 B0B1 1 V, 0x5D8 B6B7); A x0.1, + = discharge */
       put(BATT_V, V, "can1:595"); put(BATT_A, I, "can1:595");
       put(BATT_KW, ((long)(V*I*0.1 + (V*I >= 0 ? 0.5 : -0.5)))/100.0, "can1:595");   /* V x A, 0.01 kW; = 1.065 x 0x57D motor kW + aux */
+      fast_seen = 1;
       put(CV_MIN, B(2)*0.02, "can1:595"); put(CV_MAX, B(3)*0.02, "can1:595");         /* cell V min/max x0.02 (B2 <= B3 always) */
       put(BT_OUTLET, (int8_t)B(0), "can1:595");                         /* 2nd coolant temp, lags 0x598 B6 when heating (Low) */
       chg_sample(); other_sample(); }
     return;
-  case 0x5D6: if (len < 6) return;                                      /* BMS companion of 0x595, ~8 Hz */
+  case 0x5D6: NEED(fam == 0); if (len < 6) return;                      /* BMS companion of 0x595, ~8 Hz */
     put(BT_MIN, (int8_t)B(4), "can1:5D6"); put(BT_MAX, (int8_t)B(5), "can1:5D6"); return;   /* module temp min/max degC */
-  case 0x598: if (len < 7) return;                                      /* on change */
+  case 0x598: NEED(fam == 0); if (len < 7) return;                      /* on change */
     put(BT_INLET, (int8_t)B(6), "can1:598");                            /* coolant inlet degC: first to rise when heating */
     put(BT_HEATER, B(3)*100, "can1:598"); return;                       /* == can0 0x57E B6 x100 W (heater power) */
-  case 0x524: if (len < 8) return;                                      /* 10 Hz: B0B1 pack V (1 V), B6B7 s16 motor kW x1/64 */
-    put(KW1, (int16_t)(B(6) | (B(7)<<8)) / 64.0, "can1:524"); return;   /* == can0 0x57D kW on every sample of the drive */
+  case 0x524: NEED(fam == 0); if (len < 8) return;                      /* 10 Hz: B0B1 pack V (1 V), B6B7 s16 motor kW x1/64 */
+    put(KW1, (int16_t)(B(6) | (B(7)<<8)) / 64.0, "can1:524"); fast_seen = 1; return;   /* == can0 0x57D kW on every sample of the drive */
   }
-  /* ======================= can0 extras (ours, CAN-INVENTORY.md s1/s5) ======================= */
+  /* ======================= can0 extras (ours, CAN-INVENTORY.md s1/s5; Inster = 2D only) ======================= */
   if (ifi == 0 && !eff) switch (id) {
-  case 0x56D: put(CAPWH, B(6)*256 + B(7), "can0:56D"); break;          /* CR_Bms_EvEnergyCapa (VTMS name), Wh */
-  case 0x19F: if (B(1) <= 100) put(V12SOC, B(1), "can0:19F"); return;  /* V2D signalBatt_SoC, 12 V battery % */
-  case 0x56F: put(EMOT, B(0)*256 + B(1), "can0:56F");                  /* V2D CR_Mcu_Mot_Power_Wh */
+  case 0x56D: NEED(fam == 0); put(CAPWH, B(6)*256 + B(7), "can0:56D"); return;  /* CR_Bms_EvEnergyCapa (VTMS name), Wh */
+  case 0x19F: NEED(fam == 0); if (B(1) <= 100) put(V12SOC, B(1), "can0:19F"); return;  /* V2D signalBatt_SoC, 12 V battery % */
+  case 0x56F: NEED(fam == 0);
+              put(EMOT, B(0)*256 + B(1), "can0:56F");                  /* V2D CR_Mcu_Mot_Power_Wh */
               put(EGEN, B(2)*256 + B(3), "can0:56F");                  /* V2D CR_Mcu_Gen_Power_Wh */
               put(ECLIM, B(4)*256 + B(5), "can0:56F");                 /* V2D CR_Datc_ClimatePowSum_Wh */
               put(ELDC, B(6)*10, "can0:56F"); return;                  /* V2D CR_LDC_LoadPwrSum x10 (vendor-exact scale; unit Wh?) */
-  case 0x157: if (B(1) && B(1) < 255) put(TSR, B(1), "can0:157"); return;  /* GW_WARNING_PE_02 TSR speed */
-  case 0x15D: if (fam == 2 || len < 8) break; v = B(7)>>4;                 /* GW_HU_PE_00 DrivingModeState_New {7,4,4}, AppSetup 2D */
-    if (v != 15) put(DRIVE_MODE, v, "can0:15D"); break;                     /* 0 Normal 1 Sport 2 Eco 8 Eco+ */
-  case 0x05B: if (fam == 2) return; v = B(0) & 15;                         /* DriveModeState_New_Change event, then 0x0F */
+  case 0x157: NEED(fam == 0); if (B(1) && B(1) < 255) put(TSR, B(1), "can0:157"); return;  /* GW_WARNING_PE_02 TSR speed */
+  case 0x15D: NEED(fam == 0); if (len < 8) return; v = B(7)>>4;            /* GW_HU_PE_00 DrivingModeState_New {7,4,4}, AppSetup 2D */
+    if (v != 15) put(DRIVE_MODE, v, "can0:15D"); return;                    /* 0 Normal 1 Sport 2 Eco 8 Eco+ */
+  case 0x05B: NEED(fam == 0); v = B(0) & 15;                               /* DriveModeState_New_Change event, then 0x0F */
     if (v != 15) put(DRIVE_MODE, v, "can0:05B"); return;
+  /* USM settings echoes: the car answers each settings-menu toggle on these frames (settings-actuation capture; the 22
+     layouts and their candb_ours.tsv "USM echo" rows were recovered from next's build). Raw codes. */
+  case 0x17B: NEED(fam == 0); if (len < 4) return;
+    put(U_AUTOLOCK, (B(1)>>2)&3, "can0:17B"); put(U_AUTOUNLOCK, (B(3)>>2)&3, "can0:17B"); put(U_HLDELAY, B(3)&3, "can0:17B");
+    put(U_TURN1T, (B(2)>>5)&7, "can0:17B"); put(U_RWIPER, (B(3)>>6)&3, "can0:17B"); put(U_WCHG, B(1)&3, "can0:17B"); return;
+  case 0x12A: NEED(fam == 0); if (len < 8) return; put(U_ROA, (B(7)>>4)&3, "can0:12A"); return;
+  case 0x12C: NEED(fam == 0); if (len < 3) return; put(U_RWINDOW, B(2)&3, "can0:12C"); return;
+  case 0x17D: NEED(fam == 0); if (len < 8) return;
+    put(U_HBA, B(5)&3, "can0:17D"); put(U_AMB_BRT, B(4), "can0:17D"); put(U_AMB_DIM, B(3)&3, "can0:17D");
+    put(U_AMB_DM, B(7)&3, "can0:17D"); put(U_PDW, B(6)&3, "can0:17D"); return;
+  case 0x126: NEED(fam == 0); if (len < 2) return; put(U_RVM, (B(1)>>6)&3, "can0:126"); return;
+  case 0x1D4: NEED(fam == 0); if (len < 5) return;
+    put(U_CLU_WELSND, (B(0)>>6)&3, "can0:1D4"); put(U_CLU_WIPER, (B(1)>>2)&3, "can0:1D4"); put(U_CLU_ICY, B(3)&3, "can0:1D4");
+    put(U_CLU_DM, (B(4)>>3)&3, "can0:1D4"); return;
+  case 0x1D0: NEED(fam == 0); if (len < 5) return; v = B(4)>>4;            /* themes 1..4 (F = transition, 0 = none) */
+    if (v && v < 5) put(U_CLU_THEME, v, "can0:1D0"); return;
+  case 0x134: NEED(fam == 0); if (len < 7) return;
+    put(U_DEHUM, (B(0)>>2)&3, "can0:134"); put(U_WASHREC, (B(2)>>6)&3, "can0:134"); put(U_DEFOG, (B(6)>>4)&1, "can0:134"); return;
   }
 
   /* ======================= 2D family (onCAN_data_received2D) ======================= */
   if (!eff) switch (id) {
-  case 0x57D: /* CR_Mcu_MotPwrAvn_Kw -> pwrInstantDrivingKw */
+  case 0x57D: NEED(fam == 0); /* CR_Mcu_MotPwrAvn_Kw -> pwrInstantDrivingKw */
     v = ((unsigned)(u>>40)&0x1f)*32 + ((unsigned)(u>>51)&0x1f);
     if (v != 0x200) put(KW, s10(v), "2D:57D");              /* -512 = invalid (inferred) */
     return;
-  case 0x56A:
+  case 0x56A: NEED(fam == 0);
     put(LDCW, B(0)*10, "2D:56A");                            /* CR_Ldc_PwrMon_W -> pwrInstantEclectric */
     v = ((unsigned)(u>>40)&0x1f)*32 + ((unsigned)(u>>51)&0x1f);
     if (v <= 800) put(ACW, v*10, "2D:56A");                /* CR_Datc_AcnCompPwrCon_W */
@@ -423,26 +521,26 @@ static void decode(int ifi, uint32_t id, int eff, const uint8_t *d, int len){
     put(RTIMEQ, B(3)*256 + B(4), "2D:56A");                  /* CR_Bms_QcChgRemainedTime_min */
     put(CHGQ, (u>>46)&1, "2D:56A");                          /* CF_Bms_FstCha */
     return;
-  case 0x56B:
+  case 0x56B: NEED(fam == 0);
     v = B(6) + (B(5)&3)*256;                                 /* CR_Datc_PTCPwrCon_W -> pwrInstantClimatePTCP */
     if (v <= 1000) put(PTCW, v*10, "2D:56B");
     return;
-  case 0x57E:                                                /* CR_BMS_HeatPwrMonCon_W -> pwrInstantHeat */
+  case 0x57E: NEED(fam == 0);                                /* CR_BMS_HeatPwrMonCon_W -> pwrInstantHeat */
     put(HEATW, B(6)*100, "2D:57E"); /* x100: on-car raw 31 while the car's Energy screen showed Battery care 3.00 kW */
     put(EHEAT, B(7)*100, "2D:57E");                          /* CR_BMS_HeatPwrSum_Wh {byte7,len8}: x100 Wh (on-car: 0->1 after ~98 Wh at 3.05 kW) */
     put(BT_HEATER, B(6)*100, "2D:57E");                      /* same value as can1 0x598 B3; whichever arrived last */
     return;
-  case 0x135:                                                /* CR_Datc_BatteryCompPwrCon_W -> pwrInstantBattery */
+  case 0x135: NEED(fam == 0);                                /* CR_Datc_BatteryCompPwrCon_W -> pwrInstantBattery */
     if (B(1) <= 200){ put(BATW, B(1)*40, "2D:135");
       put(BT_CHILLW, B(1)*40, "2D:135"); put(BT_CHILLER, B(1) > 0, "2D:135"); }   /* chiller = compressor share for the battery */
     return;
-  case 0x132:                                                /* DATC_PE_03: driver-only display, vendor-exact: 2D table entry */
-    if (ifi == 0 && fam != 2) put(DRV_ONLY, ((u>>34)&3) == 1, "2D:132"); /* 13 = {byte4,bit2,len2} -> AppClimateModel::setDriverOnlyDisp */
+  case 0x132: NEED(fam == 0);                                /* DATC_PE_03: driver-only display, vendor-exact: 2D table entry */
+    if (ifi == 0) put(DRV_ONLY, ((u>>34)&3) == 1, "2D:132"); /* 13 = {byte4,bit2,len2} -> AppClimateModel::setDriverOnlyDisp */
     return;
-  case 0x55D:                                                /* CR_Bms_DisplaySoc, 0.5 % */
+  case 0x55D: NEED(fam == 0);                                /* CR_Bms_DisplaySoc, 0.5 % */
     if (B(6) <= 200) put(SOC, B(6)*0.5, "2D:55D");
     return;
-  case 0x55E:
+  case 0x55E: NEED(fam == 0);
     put(CHG, (u>>13)&1, "2D:55E");                           /* CF_Bms_ChgSts (1 = charging) */
     put(PCIND, (B(4)>>4)&3, "2D:55E"); /* EVBattCondIndSta: 1 while conditioning (on-car, = heater on) */
     put(RTIME, B(6)*256 + B(7), "2D:55E");                   /* CR_Bms_ScChgRemainedTime_min */
@@ -450,47 +548,44 @@ static void decode(int ifi, uint32_t id, int eff, const uint8_t *d, int len){
     if (v <= 200) put(TSOC, v*0.5, "2D:55E");
     if (B(5) <= 200) put(TSOCQ, B(5)*0.5, "2D:55E");         /* CR_Bms_TgSoc_QcChg */
     return;
-  case 0x1D1:                                                /* CF_Clu_EVDTEDisp (2D and 3DLow, same layout) */
+  case 0x1D1: NEED(fam < 2);                                 /* CF_Clu_EVDTEDisp (2D and 3DLow, same layout) */
     put(DTEC, (B(0)&1)*256 + B(1), fam==1 ? "3DL:1D1" : "2D:1D1");
     return;
-  case 0x56E:                                                /* 2D and 3DLow, same layout */
+  case 0x56E: NEED(fam < 2);                                 /* 2D and 3DLow, same layout */
     put(SPD, (B(5)&1)*256 + B(6), fam==1 ? "3DL:56E" : "2D:56E");   /* CANSpeedValue (unit = SPDU) */
     put(SPDU, (u>>45)&3, fam==1 ? "3DL:56E" : "2D:56E");             /* CF_Clu_SPEED_UNIT */
     v = (B(1)<<16) | (B(2)<<8) | B(3);                               /* CF_Clu_Odometer, 0.1 */
     if (v != 0xffffff) put(ODO, v*0.1, fam==1 ? "3DL:56E" : "2D:56E");
     return;
-  case 0x130:                                                /* WHL_SPD_xx, 14-bit; 0.03125 km/h inferred */
+  case 0x130: NEED(fam == 0);                                /* WHL_SPD_xx, 14-bit; 0.03125 km/h inferred */
     if (ifi != 0) return; /* can1 carries an unrelated 10 Hz 0x130 on the Inster (on-car) */
     put(WFR, (((B(0)&0x3f)<<8) | B(1))*0.03125, "2D:130");
     put(WFL, (((B(2)&0x3f)<<8) | B(3))*0.03125, "2D:130");
     put(WRR, (((B(4)&0x3f)<<8) | B(5))*0.03125, "2D:130");
     put(WRL, (((B(6)&0x3f)<<8) | B(7))*0.03125, "2D:130");
     return;
-  case 0x1DF:                                                /* signalAmbientTempC: degC = raw - 40 */
+  case 0x1DF: NEED(fam == 0);                                /* signalAmbientTempC: degC = raw - 40 */
     if (B(0) >= 1 && B(0) <= 100) put(AMB, (int)B(0) - 40, "2D:1DF");
     return;
-  case 0x531:                                                /* DATC_AmbientTemp_C (2D/3DL), same scale assumed */
+  case 0x531: NEED(fam < 2);                                 /* DATC_AmbientTemp_C (2D/3DL), same scale assumed */
     if (!(ok(AMB) && fsrc[AMB] && !strcmp(fsrc[AMB],"2D:1DF")) && B(0) >= 1 && B(0) <= 100)
       put(AMB, (int)B(0) - 40, fam==1 ? "3DL:531" : "2D:531");
     return;
-  case 0x1AD:                                                /* GEAR_TYPE + SCU_POS_ACT (raw codes) */
+  case 0x1AD: NEED(fam == 0);                                /* GEAR_TYPE + SCU_POS_ACT (raw codes) */
     put(GEAR, (u>>48)&0xf, "2D:1AD");
     put(SCUPOS, (u>>3)&0x1f, "2D:1AD");
     return;
-  }
-
   /* ======================= 3DLow family (onCAN_data_received3DLow) ======================= */
-  if (!eff) switch (id) {
-  case 0x591: v = B(6)*4 + (B(7)>>6);                        /* CLU_DisSpdVal 10-bit, 0x3FF error, 0.5 */
+  case 0x591: NEED(fam == 1); v = B(6)*4 + (B(7)>>6);        /* CLU_DisSpdVal 10-bit, 0x3FF error, 0.5 */
     put(SPDU, B(3)&3, "3DL:591");
     if (v != 0x3ff) put(SPD, v*0.5, "3DL:591");
     return;
-  case 0x593: v = (B(1)<<16) | (B(2)<<8) | B(3);
+  case 0x593: NEED(fam == 1); v = (B(1)<<16) | (B(2)<<8) | B(3);
     if (v != 0xffffff) put(ODO, v*0.1, "3DL:593");
     return;
-  case 0x52C: put(DTEC, (B(3)&0xf)*64 + (B(4)>>2), "3DL:52C"); return;      /* CLU_EVDTEDisp */
-  case 0x589: if (B(7) <= 200) put(SOC, B(7)*0.5, "3DL:589"); return;        /* xEV_SocDis */
-  case 0x58D: put(CHG, ((u>>38)&3)==1, "3DL:58D"); return;                   /* CHRG_ChrgSta */
+  case 0x52C: NEED(fam == 1); put(DTEC, (B(3)&0xf)*64 + (B(4)>>2), "3DL:52C"); return;      /* CLU_EVDTEDisp */
+  case 0x589: NEED(fam == 1); if (B(7) <= 200) put(SOC, B(7)*0.5, "3DL:589"); return;        /* xEV_SocDis */
+  case 0x58D: NEED(fam == 1); put(CHG, ((u>>38)&3)==1, "3DL:58D"); return;                   /* CHRG_ChrgSta */
   }
 
   /* ======================= 3DHigh family (onCAN_data_received3DHigh) =======================
@@ -498,6 +593,7 @@ static void decode(int ifi, uint32_t id, int eff, const uint8_t *d, int len){
   switch (id) {
   case 0x253: case 0x9425003:                                /* MCU_MG1PowerAvnKwValue */
   case 0x2D8: case 0xB42D503: {                              /* MCU_Mg2PwrAvnKwVal */
+    NEED(fam == 2);
     int m = (id==0x2D8 || id==0xB42D503);
     v = B(5) + (B(6)&3)*256;
     if (v == 0x1ff) return;                                  /* slot: 0x1FF = invalid */
@@ -505,38 +601,70 @@ static void decode(int ifi, uint32_t id, int eff, const uint8_t *d, int len){
     int s=0; for (int i=0;i<2;i++) if (mgt[i]>=0 && now_ms()-mgt[i] <= STALE_MS) s += mg[i];
     put(KW, s, "3DH:253+2D8");
     return; }
-  case 0x257: case 0x9425502: put(LDCW, B(3)*10, "3DH:257"); return;        /* LDC_PwrMonVal */
-  case 0x147: case 0x5014502: v = (B(4)&3)*256 + B(3);                       /* DATC_AcnECompCnsmptPwrVal */
+  case 0x257: case 0x9425502: NEED(fam == 2); put(LDCW, B(3)*10, "3DH:257"); return;        /* LDC_PwrMonVal */
+  case 0x147: case 0x5014502: NEED(fam == 2); v = (B(4)&3)*256 + B(3);                       /* DATC_AcnECompCnsmptPwrVal */
     { if (v <= 800) put(ACW, v*20, "3DH:147"); } return;
-  case 0x1B2: case 0x6C1B002: v = (B(0)>>6) + B(1)*4;                         /* DATC_PtcPwrCnsmptnVal */
+  case 0x1B2: case 0x6C1B002: NEED(fam == 2); v = (B(0)>>6) + B(1)*4;                         /* DATC_PtcPwrCnsmptnVal */
     { if (v <= 1000) put(PTCW, v*10, "3DH:1B2"); } return;
-  case 0x92: case 0x2409002:                                                  /* DATC_ClmtPwrCnsmptn_W */
+  case 0x92: case 0x2409002: NEED(fam == 2);                                                  /* DATC_ClmtPwrCnsmptn_W */
     put(DATCW, ((B(5)&0x3f)*16 + (B(4)>>4))*20, "3DH:092"); return;
-  case 0x382: case 0xE038201: put(BATW, B(7)*40, "3DH:382"); return;          /* DATC_BattCompPwrCnsmptn_W */
-  case 0x25D: case 0x9425A03: put(HEATW, B(2)*100, "3DH:25D");               /* xEV_BatHeatPwrMonCon_W */
-    /* THEORY (never seen on a car): EV_BatteryConditioning = d5>>6 (AppNavi Gen3High handler + Fidel10 read the
-     * same bits). 2 = conditioning mode on -> PCST 2 like the Inster's "armed". */
-    if (len >= 6){ unsigned m = B(5)>>6; put(PCST, m == 2 ? 2 : 0, "3DH:25D"); } return;
-  case 0x2AD: if (len >= 2) put(PCIND, (B(1)>>4)&3, "3DH:2AD"); return;      /* THEORY: EVBattCondIndSta d1 b4-5 (Fidel10: 0x15 active) */
-  case 0x2FC: case 0xBC2FA02: if (B(7) <= 200) put(SOC, B(7)*0.5, "3DH:2FC"); return;  /* xEV_SocDis */
-  case 0x2B7: case 0xAC2B502: put(DTE, (B(1)&7)*256 + B(0), "3DH:2B7"); return;      /* VCU_DteBaseVal */
-  case 0x316: case 0xC431501: put(DTEC, (B(4)&0x3f)*16 + (B(3)>>4), "3DH:316"); return; /* CLU_EVDTEDisp */
-  case 0x227: case 0x8822502: if (fam != 2) return;                          /* 2D: 0x227 = HU precond TX */
+  case 0x382: case 0xE038201: NEED(fam == 2); put(BATW, B(7)*40, "3DH:382");                 /* DATC_BattCompPwrCnsmptn_W */
+    if (B(7) <= 200){ put(BT_CHILLW, B(7)*40, "3DH:382"); put(BT_CHILLER, B(7) > 0, "3DH:382"); } return;  /* battery chiller share */
+  case 0x25D: case 0x9425A03: NEED(fam == 2);                                                 /* xEV_BatHeatPwrMonCon_W */
+    put(HEATW, B(2)*100, "3DH:25D"); put(BT_HEATER, B(2)*100, "3DH:25D");
+    /* ultragain's issue (Kia EV6): d3 = battery heater energy sum x100 Wh (like the 2D 0x57E B7) */
+    if (len >= 4) put(EHEAT, B(3)*100, "3DH:25D");
+    /* EV_BatteryConditioning = d5>>6 (AppNavi Gen3High handler + Fidel10 read the same bits): 2 = conditioning ARMED
+       (ultragain, EV6; next's build published it as PCST 2 = heating). Heating = d2 heater power > 0 (or 0x2AD below). */
+    if (len >= 6){ h3_seen = 1; h3_armed = (B(5)>>6) == 2; h3_heat = B(2) > 0; pcst_3dh("3DH:25D"); }
+    return;
+  case 0x2AD: NEED(fam == 2); if (len < 2) return;           /* EVBattCondIndSta d1 b4-5 (Fidel10: 0x15 active); 1 = heating (ultragain) */
+    h3_ind = (B(1)>>4)&3; put(PCIND, h3_ind, "3DH:2AD"); pcst_3dh("3DH:2AD"); return;
+  case 0x2FC: case 0xBC2FA02: NEED(fam == 2);
+    /* xEV_SocDis. 0 is rejected (Oldcustard cdae7fe: both SoC IDs read 0 for ~0.4 s at bus events) */
+    if (B(7) && B(7) <= 200) put(SOC, B(7)*0.5, "3DH:2FC");
+    /* beckershoff cad1471 (Fidel10, car-validated on an Ioniq 5): byte2 = min cell temp, signed degC; a transient 0 is
+       ignored. ultragain (EV6): byte3 = max; Fidel10 found no max on the Ioniq 5, so BT_MAX is taken on the EV6 only. */
+    if (len >= 3 && B(2)) put(BT_MIN, (int8_t)B(2), "3DH:2FC");
+    if (len >= 4 && B(3) && car_ev6()) put(BT_MAX, (int8_t)B(3), "3DH:2FC");
+    return;
+  /* Oldcustard cdae7fe: SoC, 0.5 %/bit. The 29-bit form is on can1 at ~5 Hz for the whole drive, while 0x2FC (above) is
+     change-driven and often absent for a whole drive (Maps then got the 50 % fallback); on the owner's car it changes to
+     the same value within 100 ms of every 0x0BC2FA02 change. 0 is rejected. */
+  case 0xC832001: NEED(fam == 2); if (B(7) && B(7) <= 200) put(SOC, B(7)*0.5, "3DH:321"); return;
+  /* ultragain's issue (Kia EV6, can1): 0x364 B3 battery coolant pump (raw), B4 heater inlet degC, B5 return degC. EV6 only. */
+  case 0x364: NEED(fam == 2); if (len < 6 || !car_ev6()) return;
+    put(COOL_ACT, B(3), "3DH:364"); put(BT_INLET, (int8_t)B(4), "3DH:364"); put(BT_OUTLET, (int8_t)B(5), "3DH:364"); return;
+  case 0x2B7: case 0xAC2B502: NEED(fam == 2); put(DTE, (B(1)&7)*256 + B(0), "3DH:2B7"); return;      /* VCU_DteBaseVal */
+  case 0x316: case 0xC431501: NEED(fam == 2); put(DTEC, (B(4)&0x3f)*16 + (B(3)>>4), "3DH:316"); return; /* CLU_EVDTEDisp */
+  case 0x227: case 0x8822502: NEED(fam == 2);                                 /* 2D: 0x227 = HU precond TX */
     v = (B(3)<<16) | (B(2)<<8) | B(1);                                          /* CLU_OdoVal, 0.1 */
     if (v != 0xffffff) put(ODO, v*0.1, "3DH:227"); return;
-  case 0x326: case 0xC832501: put(CHG, (B(4)&3)==1, "3DH:326"); return;        /* CHRG_ChrgSta */
-  case 0x333: case 0xCC33003: if (B(7) <= 200) put(TSOC, B(7)*0.5, "3DH:333"); return;  /* ScChgTargetSOCSync */
-  case 0x334: case 0xCC33004: if (B(0) <= 200) put(TSOCQ, B(0)*0.5, "3DH:334"); return; /* QcChgTargetSOCSync */
-  case 0x1F7: case 0x7C1F502: put(RTIMEQ, B(1)*256 + B(0), "3DH:1F7"); return; /* VCRM_QckChrgRmnTimeVal */
-  case 0x1F8: case 0x7C1F503: put(RTIME, B(4)*256 + B(3), "3DH:1F8"); return;  /* VCRM_EuroStndChrgRmnTimeVal */
-  case 0x1AB:                                                /* CLU_DisSpdVal - ONLY in 3DHigh (2D 0x1AB = VCU flags) */
-    if (fam == 2) {                                          /* vendor-exact: byte6 + ((byte7&3)<<2), x0.5 */
-      put(SPD, (B(6) + (unsigned)((u>>54)&0xc))*0.5, "3DH:1AB");
-      put(SPDU, (u>>30)&3, "3DH:1AB");                       /* CF_Clu_SPEED_UNIT = table entry 1 (byte3 bit6 len2) */
-    }
+  case 0x326: case 0xC832501: NEED(fam == 2); put(CHG, (B(4)&3)==1, "3DH:326"); return;  /* CHRG_ChrgSta (cable-present is (B3>>2)&3 per Fidel10, no field) */
+  /* beckershoff cad1471 (Fidel10, car-validated): charge door (data[4]>>1)&3 = 1 open, 2 closed; M-CAN, may be absent on the I-CAN bus */
+  case 0x3AA: NEED(fam == 2); if (len >= 5) put(CDOOR, (B(4)>>1)&3, "3DH:3AA"); return;
+  case 0x333: case 0xCC33003: NEED(fam == 2); if (B(7) <= 200) put(TSOC, B(7)*0.5, "3DH:333"); return;  /* ScChgTargetSOCSync */
+  case 0x334: case 0xCC33004: NEED(fam == 2); if (B(0) <= 200) put(TSOCQ, B(0)*0.5, "3DH:334"); return; /* QcChgTargetSOCSync */
+  case 0x1F7: case 0x7C1F502: NEED(fam == 2); put(RTIMEQ, B(1)*256 + B(0), "3DH:1F7"); return; /* VCRM_QckChrgRmnTimeVal */
+  case 0x1F8: case 0x7C1F503: NEED(fam == 2); put(RTIME, B(4)*256 + B(3), "3DH:1F8"); return;  /* VCRM_EuroStndChrgRmnTimeVal */
+  /* beckershoff d0c580a: VCU gear selector B4 = 0 P, 5 D, 6 N, 7 R (Hyundai selector enum; read on an IONIQ 5 drive with D,
+     a D-N-R shift, reversing and P). GEAR = that raw code (2D: 0x1AD's raw code); N Sound's prnd: 0 D, 1 P, 2 R, 3 N. */
+  case 0x036: NEED(fam == 2); if (eff || len < 5) return; v = B(4);
+    if (v == 0 || (v >= 5 && v <= 7)){ put(GEAR, v, "3DH:036"); F.prnd = v == 0 ? 1 : v == 5 ? 0 : v == 6 ? 3 : 2; F.ok_prnd = 1; }
+    return;
+  case 0x1AB: NEED(fam == 2);                                /* CLU_DisSpdVal - ONLY in 3DHigh (2D 0x1AB = VCU flags) */
+    put(SPD, (B(6) + (unsigned)((u>>54)&0xc))*0.5, "3DH:1AB"); /* vendor-exact: byte6 + ((byte7&3)<<2), x0.5 */
+    put(SPDU, (u>>30)&3, "3DH:1AB");                         /* CF_Clu_SPEED_UNIT = table entry 1 (byte3 bit6 len2) */
     return;
   }
+#undef NEED
 }
+/* bus 0/1 named can0/can1 only (a recording's bus index can name another interface); CAN FD payloads are not decoded */
+static int canN(const char *s);
+static char busname[8][16];
+static void decode(int ifi, uint32_t id, int eff, const uint8_t *d, int len){
+  if (ifi < 0 || ifi > 1 || canN(busname[ifi]) != ifi || len > 8) return;
+  mark_family(id, eff); decode_frame(ifi, id, eff, d, len); }
 
 /* ---------------------------------------------------------------- source switch (/tmp/.ndg_src.conf) */
 static const char *p_srcconf = "/tmp/.ndg_src.conf";
@@ -577,21 +705,24 @@ static int out_map(int f){
 
 /* ---------------------------------------------------------------- latest-frame store (for "F") */
 #define MAXID 2048
-#define NBUS 4                       /* can0..can3 (enumerated from /sys/class/net at start) */
-static unsigned char last[NBUS][MAXID][8]; static int lastlen[NBUS][MAXID]; static int seen[NBUS][MAXID];
+#define NBUS 8                       /* bus indexes 0..7 (see BUSES at the top) */
+#define MAXDL 64                     /* CAN FD payload */
+static unsigned char last[NBUS][MAXID][MAXDL]; static int lastlen[NBUS][MAXID]; static int seen[NBUS][MAXID];
 static long busframes[NBUS];         /* frames received per bus since start */
+static long busfd[NBUS];             /* CAN FD frames per bus */
+static int busmaxlen[NBUS];          /* largest payload seen per bus */
 #define MAXEFF 128
-static uint32_t effid[MAXEFF]; static int effif[MAXEFF], efflen[MAXEFF]; static unsigned char effd[MAXEFF][8]; static int neff;
+static uint32_t effid[MAXEFF]; static int effif[MAXEFF], efflen[MAXEFF]; static unsigned char effd[MAXEFF][MAXDL]; static int neff;
 
-/* ---------------------------------------------------------------- explorer stats (11-bit IDs, both buses) */
+/* ---------------------------------------------------------------- explorer stats (11-bit IDs, every bus) */
 #define RING 10
 static long cnt[NBUS][MAXID], tfirst[NBUS][MAXID], tlast[NBUS][MAXID], tchg[NBUS][MAXID][8], tlastchg[NBUS][MAXID];
 static long ring_t[RING], ring_c[RING][NBUS][MAXID]; static int ring_n, ring_i;   /* count snapshots each tick */
 static int dbdirty = 1, dbv = 0;
 
-static void store(int i, uint32_t id, int eff, const uint8_t *d, int len){
-  if (i<0 || i>=NBUS) return;
-  busframes[i]++;
+static void store(int i, uint32_t id, int eff, int fd, const uint8_t *d, int len){
+  if (i<0 || i>=NBUS || len<0 || len>MAXDL) return;
+  busframes[i]++; if (fd) busfd[i]++; if (len > busmaxlen[i]) busmaxlen[i] = len;
   if (!eff) {
     long t=now_ms();
     if (!seen[i][id]) { tfirst[i][id]=t; dbdirty=1; for (int k=0;k<8;k++) tchg[i][id][k]=-1; tlastchg[i][id]=-1; }
@@ -599,6 +730,54 @@ static void store(int i, uint32_t id, int eff, const uint8_t *d, int len){
     memcpy(last[i][id], d, len); lastlen[i][id]=len; seen[i][id]=1; cnt[i][id]++; tlast[i][id]=t; return; }
   for (int k=0;k<neff;k++) if (effid[k]==id && effif[k]==i){ memcpy(effd[k],d,len); efflen[k]=len; return; }
   if (neff < MAXEFF){ effid[neff]=id; effif[neff]=i; memcpy(effd[neff],d,len); efflen[neff]=len; neff++; } }
+
+/* the family became known: decode every held ID's latest frame, oldest first, at the time it arrived */
+static void flush_held(void){
+  if (!nheld) return;
+  int f = family(); if (f < 0 && candb_fam() < 0) return;
+  static struct { long t; short b, id; } L[2*MAXID]; int n = 0;
+  for (int b = 0; b < 2; b++) for (int id = 0; id < MAXID; id++){
+    if (!held[b][id]) continue; held[b][id] = 0; if (!seen[b][id]) continue;
+    int k = n++; while (k > 0 && L[k-1].t > tlast[b][id]){ L[k] = L[k-1]; k--; }
+    L[k].t = tlast[b][id]; L[k].b = b; L[k].id = id; }
+  nheld = 0;
+  for (int k = 0; k < n; k++) if (lastlen[L[k].b][L[k].id] <= 8){
+    tover = L[k].t; decode_frame(L[k].b, L[k].id, 0, last[L[k].b][L[k].id], lastlen[L[k].b][L[k].id]); }
+  tover = -1; }
+
+/* ---------------------------------------------------------------- bus names (index <-> interface) */
+static int canN(const char *s){                    /* "canN" -> N (0..99), else -1 */
+  if (s[0]!='c' || s[1]!='a' || s[2]!='n' || !s[3]) return -1;
+  int n = 0; for (s += 3; *s; s++){ if (*s < '0' || *s > '9' || n >= 100) return -1; n = n*10 + (*s - '0'); }
+  return n; }
+static int bus_find(const char *nm){ for (int i=0;i<NBUS;i++) if (busname[i][0] && !strcmp(busname[i],nm)) return i; return -1; }
+/* index for an interface name: canN keeps N (if free), any other name takes the first free index from 2 up (2..7, 0, 1) */
+static int bus_add(const char *nm){
+  int i = bus_find(nm); if (i >= 0) return i;
+  if (!nm[0] || strlen(nm) >= sizeof busname[0]) return -1;
+  int n = canN(nm);
+  if (n >= 0 && n < NBUS){ if (busname[n][0]) return -1; snprintf(busname[n],sizeof busname[0],"%s",nm); return n; }
+  for (int k = 2; k < 2+NBUS; k++){ int j = k % NBUS; if (!busname[j][0]){ snprintf(busname[j],sizeof busname[0],"%s",nm); return j; } }
+  return -1; }
+static void bus_map_str(char *o, size_t sz){        /* "0=can0 1=can1 2=can2" */
+  o[0] = 0; for (int i=0;i<NBUS;i++) if (busname[i][0]){ size_t l = strlen(o); snprintf(o+l, sz-l, "%s%d=%s", o[0]?" ":"", i, busname[i]); } }
+/* replay: bus names from the recording's "# ndg_canrx buses:" line, else from the frame lines (canN first, so can0/can1
+   keep index 0/1 whatever order they appear in) */
+static void replay_names(const char *path){
+  FILE *f = fopen(path,"r"); if (!f) return;
+  char line[512], nm[32], seen_n[32][16]; int ns = 0;
+  while (fgets(line,sizeof line,f)){
+    if (line[0]=='#'){
+      char *p = strstr(line,"# ndg_canrx buses:"); if (!p) continue; p += 18;
+      unsigned i; int n; while (sscanf(p," %u=%31s%n",&i,nm,&n) == 2){ p += n;
+        if (i < NBUS && !busname[i][0] && bus_find(nm) < 0 && strlen(nm) < sizeof busname[0]) snprintf(busname[i],sizeof busname[0],"%s",nm); }
+      continue; }
+    long t; if (sscanf(line,"%ld %31s",&t,nm) != 2 || strlen(nm) >= 16 || bus_find(nm) >= 0) continue;
+    int k; for (k=0;k<ns;k++) if (!strcmp(seen_n[k],nm)) break;
+    if (k == ns && ns < 32) snprintf(seen_n[ns++],16,"%s",nm); }
+  fclose(f);
+  for (int k=0;k<ns;k++) if (canN(seen_n[k]) >= 0 && canN(seen_n[k]) < NBUS) bus_add(seen_n[k]);
+  for (int k=0;k<ns;k++) bus_add(seen_n[k]); }
 
 /* ---------------------------------------------------------------- candidate DB (generated) + expression evaluator */
 typedef struct { short bus; unsigned short id; const char *src, *conf, *name, *status, *note; } cand_t;
@@ -681,69 +860,196 @@ static const char *p_recflag = "/tmp/.ndg_canrec", *p_recpause = "/tmp/.ndg_canr
 static FILE *rec; static char recpath[400]; static char recerr[64];
 static long rec_t0, rec_bytes, rec_frames, rec_partbytes, rec_busfr[NBUS]; static int rec_part, rec_paused, rec_active;
 static long rec_max = 50L*1024*1024;   /* rotate size (env NDG_RECMAX for tests) */
-static long rr_t, rr_b; static double rec_bps = -1;   /* measured write rate (bytes/s, ~60 s window) */
+static long rec_part_at, rec_wr_closed;   /* size of the part when this program opened it; bytes written to closed parts */
+static long rr_t; static long rr_b; static unsigned rr_f; static double rec_bps = -1;   /* rate window: start, bytes, frame counter */
+static long rec_win_ms = 60000;       /* rate window (env NDG_RECWIN_MS, >= 500); the rate line goes to stderr every 10 windows */
+static long rec_hold_ms = 2000;       /* frames are held this long before they are written (env NDG_RECHOLD_MS): privacy reach-back */
+static int rec_idle; static long rec_idle_logt;
 static long rec_free_mb = -1, rec_free_t = -100000, rec_lograte_t;
 static long rec_min_mb = 64;   /* auto-pause recording when the stick has less than this free (env NDG_RECMIN_MB); it can never fill the stick and crowd out the session log/outputs */
 static int  rec_lowpause = 0;  /* 1 = recording auto-paused because the stick is low on space (distinct from the hub pause) */
+static int  rec_raw = 0;       /* NDG_LOG_RAW=1: identifier frames are recorded as they are (the owner's own debugging) */
+static long rec_sync_t;        /* last fsync of the recording (Oldcustard cdae7fe) */
 static int rec_path_ok(const char *p){
   return (!strncmp(p,"/media/",7) || !strncmp(p,"/mnt/",5) || !strncmp(p,"/run/media/",11)) && !strstr(p,"..") && strlen(p) < 380; }
-static void rec_close(const char *why){ if (rec){ fprintf(rec,"# ndg_canrx rec %s frames=%ld bytes=%ld t_ms=%ld\n",why,rec_frames,rec_bytes,now_ms()-rec_t0); fclose(rec); rec=NULL; } }
+
+/* frame queue: every frame waits rec_hold_ms here, so a VIN found in a later frame can still blank the earlier ones */
+#define RQN 16384
+static struct rqe { long t; uint32_t id; uint8_t bus, eff, fd, len, zero; uint8_t d[MAXDL]; } rq[RQN];
+static unsigned rq_head, rq_tail;
+/* comment lines queued at their place between frames */
+#define NQN 64
+static struct { unsigned pos; char s[340]; } nq[NQN]; static int nq_f, nq_n;
+static void nq_out(unsigned pos, int all){
+  while (nq_n){ if (!all && (int)(nq[nq_f].pos - pos) > 0) return;
+    if (rec) fputs(nq[nq_f].s, rec); nq_f = (nq_f+1) % NQN; nq_n--; } }
+static void rec_fclose(void){
+  long p = rec ? ftell(rec) : -1; rec_wr_closed += p > rec_part_at ? p - rec_part_at : 0; fclose(rec); rec = NULL; }
+static long rec_written(void){ long p = rec ? ftell(rec) : -1; return rec_wr_closed + (p > rec_part_at ? p - rec_part_at : 0); }
+static void rec_open_part(const char *why);
+static void rq_write_one(void){
+  unsigned i = rq_tail; nq_out(i, 0); rq_tail++;
+  if (!rec) return;
+  static const uint8_t z[MAXDL]; const struct rqe *e = &rq[i % RQN];
+  char l[320]; const char *bn = busname[e->bus][0] ? busname[e->bus] : "can?";
+  int n = snprintf(l, sizeof l, e->eff ? "%ld %s %08X " : "%ld %s %03X ", e->t, bn, e->id);
+  n += snprintf(l+n, sizeof l-n, e->fd ? "F%d" : "%d", e->len);
+  const uint8_t *d = e->zero ? z : e->d;
+  for (int k = 0; k < e->len; k++) n += snprintf(l+n, sizeof l-n, " %02X", d[k]);
+  l[n++] = '\n'; l[n] = 0;
+  if (fputs(l, rec) < 0){ snprintf(recerr,sizeof recerr,"write error"); rec_fclose(); nq_n = 0; rq_tail = rq_head; return; }
+  rec_frames++; rec_bytes += n; rec_partbytes += n; rec_busfr[e->bus]++;
+  if (rec_partbytes > rec_max){ fprintf(rec,"# ndg_canrx rotate -> part %d\n",rec_part+1); rec_fclose(); rec_part++; rec_open_part("rotated"); } }
+static void rec_note(const char *s){
+  if (!rec) return;
+  char l[340]; snprintf(l, sizeof l, "# %ld %s\n", now_ms()-rec_t0, s);
+  if (rq_tail == rq_head && !nq_n){ fputs(l, rec); return; }
+  if (nq_n == NQN){ while (rq_tail != rq_head && nq[nq_f].pos != rq_tail) rq_write_one(); nq_out(rq_tail, 0); }
+  if (!rec) return;
+  int k = (nq_f + nq_n) % NQN; nq[k].pos = rq_head; snprintf(nq[k].s, sizeof nq[k].s, "%s", l); nq_n++; }
+static void rec_close(const char *why){
+  if (rec){
+    while (rq_tail != rq_head) rq_write_one();
+    nq_out(0, 1);
+    if (rec){ fprintf(rec,"# ndg_canrx rec %s frames=%ld bytes=%ld t_ms=%ld\n",why,rec_frames,rec_bytes,now_ms()-rec_t0); rec_fclose(); } }
+  nq_n = 0; rq_tail = rq_head; }
 static void rec_open_part(const char *why){
   char p[420]; if (rec_part) snprintf(p,sizeof p,"%s.%d",recpath,rec_part); else snprintf(p,sizeof p,"%s",recpath);
   rec=fopen(p,"a"); rec_partbytes=0;
   if (!rec){ snprintf(recerr,sizeof recerr,"open failed (stick gone/RO?)"); return; }
-  fseek(rec,0,SEEK_END); rec_partbytes=ftell(rec); if (rec_partbytes<0) rec_partbytes=0;
-  fprintf(rec,"# ndg_canrx recording part %d %s epoch=%ld t_ms=%ld (t_ms since start, bus, id, dlc, bytes)\n",rec_part,why,(long)time(NULL),now_ms()-rec_t0); }
+  fseek(rec,0,SEEK_END); rec_part_at=ftell(rec); if (rec_part_at<0) rec_part_at=0; rec_partbytes=rec_part_at;
+  fprintf(rec,"# ndg_canrx recording part %d %s epoch=%ld t_ms=%ld (t_ms since start, bus, id, dlc or F<len> = CAN FD, bytes)\n",rec_part,why,(long)time(NULL),now_ms()-rec_t0);
+  char bm[200]; bus_map_str(bm, sizeof bm); fprintf(rec,"# ndg_canrx buses: %s\n",bm);
+  if (!rec_raw) fputs("# privacy: data bytes of 0x515-0x517 (vehicle identifier text) and of every frame carrying VIN-shaped text (17 chars, also split over frames of one ID or byte-reversed per frame) written as 00; LOG_RAW=1 keeps them\n",rec);
+  /* Oldcustard cdae7fe: commit the new file's directory entry now - on 2026-12-14 a whole drive's recording (12008
+     frames logged) was missing from the stick afterwards, its FAT directory entry never written before power-off */
+  fflush(rec); fsync(fileno(rec)); rec_sync_t = now_ms();
+  { char dc[420]; snprintf(dc,sizeof dc,"%s",p); int dfd=open(dirname(dc),O_RDONLY); if (dfd>=0){ fsync(dfd); close(dfd); } } }
+
+/* ---- privacy: VIN-shaped text (LOG_RAW=0). Per (bus, ID): three 17-character windows over the data bytes, in order,
+   after an ISO-TP header (first frame 2 bytes, consecutive frame 1) and byte-reversed per frame, each continuing over
+   the ID's consecutive frames. A full window that looks like a VIN blanks the frames its characters came from (those
+   still queued) and every later frame of that ID. */
+#define VKN 4096
+static struct vks { uint64_t key; uint8_t used, flagged, cnt[3]; char w[3][17]; unsigned idx[3][17]; } vk[VKN];
+static int vin_ch(uint8_t c){ return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z' && c != 'I' && c != 'O' && c != 'Q'); }
+static int vin_feed(struct vks *s, int w, uint8_t c, unsigned idx){
+  if (!vin_ch(c)){ s->cnt[w] = 0; return 0; }
+  if (s->cnt[w] == 17){ memmove(s->w[w], s->w[w]+1, 16); memmove(s->idx[w], s->idx[w]+1, 16*sizeof(unsigned)); s->w[w][16] = c; s->idx[w][16] = idx; }
+  else { s->w[w][s->cnt[w]] = c; s->idx[w][s->cnt[w]] = idx; if (++s->cnt[w] != 17) return 0; }
+  const char *x = s->w[w]; int dig = 0, oth = 0, dist = 0;
+  for (int i = 0; i < 17; i++){ if (x[i] >= '0' && x[i] <= '9') dig++; else oth++;
+    int dup = 0; for (int j = 0; j < i; j++) if (x[j] == x[i]) dup = 1; dist += !dup; }
+  if (oth < 2 || dig < 4 || dist < 5) return 0;
+  for (int i = 13; i < 17; i++) if (x[i] < '0' || x[i] > '9') return 0;   /* a VIN ends in digits (serial number) */
+  for (int i = 0; i < 17; i++){ unsigned q = s->idx[w][i]; if (q - rq_tail < rq_head - rq_tail) rq[q % RQN].zero = 1; }
+  return 1; }
+static void rec_scan(unsigned idx, struct rqe *e){
+  if (rec_raw) return;
+  if (!e->eff && e->id >= 0x515 && e->id <= 0x517){ e->zero = 1; return; }    /* vehicle identifier text (gen_candb.py) */
+  uint64_t key = (uint64_t)e->bus << 33 | (uint64_t)e->eff << 32 | e->id;
+  unsigned h0 = (unsigned)((key * 0x9E3779B97F4A7C15ULL) >> 52), h = h0;
+  struct vks tmp, *s = NULL;
+  do { struct vks *c = &vk[h % VKN];
+    if (!c->used){ c->used = 1; c->key = key; s = c; break; }
+    if (c->key == key){ s = c; break; }
+  } while (++h != h0 + VKN);
+  if (!s){ memset(&tmp, 0, sizeof tmp); s = &tmp; }                 /* table full: this frame alone */
+  if (s->flagged){ e->zero = 1; return; }
+  int n = e->len; if (!n) return;
+  int skip = (e->d[0]>>4) == 1 ? (n != 1) + 1 : (e->d[0]>>4) == 2;
+  int hit = 0;
+  for (int k = 0; k < n; k++) hit |= vin_feed(s, 0, e->d[k], idx);
+  for (int k = skip; k < n; k++) hit |= vin_feed(s, 1, e->d[k], idx);
+  for (int k = n-1; k >= 0; k--) hit |= vin_feed(s, 2, e->d[k], idx);
+  if (!hit) return;
+  if (s != &tmp) s->flagged = 1;
+  char m[120]; snprintf(m, sizeof m, e->eff ? "privacy: VIN-shaped text on %s %08X: its data bytes are written as 00 from now on"
+                                            : "privacy: VIN-shaped text on %s %03X: its data bytes are written as 00 from now on", busname[e->bus], e->id);
+  rec_note(m); fprintf(stderr,"ndg_canrx rec: %s\n",m); }
+/* a received frame into the queue (the caller has stored it) */
+static void rec_frame(int i, uint32_t id, int eff, int fd, const uint8_t *d, int len){
+  if (!rec) return;
+  if (rq_head - rq_tail >= RQN){ rq_write_one(); if (!rec) return; }
+  unsigned q = rq_head++; struct rqe *e = &rq[q % RQN];
+  e->t = now_ms()-rec_t0; e->id = id; e->bus = i; e->eff = eff; e->fd = fd; e->len = len; e->zero = 0; memcpy(e->d, d, len);
+  rec_scan(q, e); }
+
 static void rec_free(void){
   if (!recpath[0] || now_ms()-rec_free_t < 10000) return; rec_free_t=now_ms();
   char dir[400]; snprintf(dir,sizeof dir,"%s",recpath); char *sl=strrchr(dir,'/'); if (sl) *sl=0;
   struct statvfs v; rec_free_mb = statvfs(dir,&v)==0 ? (long)((double)v.f_bavail*v.f_frsize/1048576.0) : -1; }
-static void rec_rate(void){                                     /* ~60 s window rate + a log line now and then */
-  long t=now_ms();
-  if (!rec){ rr_t=t; rr_b=rec_bytes; return; }
-  if (t-rr_t >= 60000){ rec_bps = (rec_bytes-rr_b)*1000.0/(t-rr_t); rr_t=t; rr_b=rec_bytes;
-    if (rec_lograte_t==0 || t-rec_lograte_t >= 600000){ rec_lograte_t=t;
-      double mbh=rec_bps*3600/1048576.0;
-      fprintf(stderr,"ndg_canrx rec: %.1f KB/s = %.1f MB/h measured; stick free %ld MB -> ~%.0f h left; %ld frames in %s(+%d parts)\n",
-              rec_bps/1024, mbh, rec_free_mb, mbh>0&&rec_free_mb>0?rec_free_mb/mbh:-1.0, rec_frames, recpath, rec_part); } } }
+/* rate per rec_win_ms window; a window without frames = bus idle (car off / buses asleep), logged once per 10 windows */
+static void rec_rate(void){
+  long t = now_ms(); unsigned hd = rq_head;
+  if (!rec){ rr_b = rec_written(); rr_f = hd; rr_t = t; return; }
+  long dt = t - rr_t; if (dt < rec_win_ms) return;
+  long cur = rec_written(), nfr = (long)(hd - rr_f); rr_t = t;
+  if (!nfr){
+    rec_bps = 0;
+    if (!rec_idle || t - rec_idle_logt >= rec_win_ms*10){ rec_idle_logt = t; rec_idle = 1; rr_f = hd; rr_b = cur;
+      fprintf(stderr,"ndg_canrx rec: bus idle - no CAN frames in the last %ld s (car off or buses asleep); still armed, %ld frames so far in %s(+%d parts)\n",
+              dt/1000, rec_frames, recpath, rec_part);
+      rec_note("bus idle: no frames in the last window"); }
+    else { rec_idle = 1; rr_f = hd; rr_b = cur; }
+    rec_lograte_t = 0; return; }
+  long by = cur - rr_b; if (by < 0) by = 0;
+  rec_bps = by*1000.0/dt; int was = rec_idle; rec_idle = 0; rr_f = hd; rr_b = cur;
+  if (was){ fprintf(stderr,"ndg_canrx rec: frames again (%ld in %ld s)\n", nfr, dt/1000); rec_note("bus active again"); }
+  if (rec_lograte_t == 0 || t - rec_lograte_t >= rec_win_ms*10){
+    double mbh = rec_bps*3600/1048576.0; char fs[80]; rec_lograte_t = t;
+    if (rec_free_mb < 0) snprintf(fs,sizeof fs,"stick free unknown");
+    else if (mbh <= 0) snprintf(fs,sizeof fs,"stick free %ld MB",rec_free_mb);
+    else if (rec_free_mb/mbh <= 9999) snprintf(fs,sizeof fs,"stick free %ld MB -> ~%.0f h left",rec_free_mb,rec_free_mb/mbh);
+    else snprintf(fs,sizeof fs,"stick free %ld MB -> > 9999 h left",rec_free_mb);
+    fprintf(stderr,"ndg_canrx rec: %.1f KB/s = %.1f MB/h measured (%ld frames, %ld bytes in %ld s); %s; %ld frames in %s(+%d parts)\n",
+            rec_bps/1024, mbh, nfr, by, dt/1000, fs, rec_frames, recpath, rec_part); } }
 static void rec_tick(void){
   struct stat st; char want[400]="";
   if (stat(p_recflag,&st)==0){ FILE *f=fopen(p_recflag,"r"); if (f){ if (fgets(want,sizeof want,f)) want[strcspn(want,"\r\n")]=0; fclose(f); } }
   if (!want[0]){ if (rec || recpath[0]) { rec_close("stop (flag removed)"); recpath[0]=0; rec_active=0; rec_paused=0; } return; }      /* flag removed -> stop */
   int pz = stat(p_recpause,&st)==0;
-  if (recpath[0] && !strcmp(want,recpath) && rec_active) {                             /* running or paused */
-    if (pz && !rec_paused){ rec_close("PAUSED (hub)"); rec_paused=1; return; }
-    if (!pz && rec_paused){ rec_paused=0; recerr[0]=0; rec_open_part("RESUMED (hub)"); return; }
-    if (rec){ fflush(rec); if (ferror(rec)){ snprintf(recerr,sizeof recerr,"write error (stick removed?)"); fclose(rec); rec=NULL; } }
-    rec_free(); rec_rate();
-    /* low-space auto-pause: stop writing before the stick fills so the session log/outputs always have room.
-       Resumes on its own once there is headroom again (e.g. after rotation files are pulled). Independent of the hub pause. */
-    if (!rec_paused && rec_free_mb >= 0){
-      if (!rec_lowpause && rec_free_mb < rec_min_mb){
-        rec_close("AUTO-PAUSED: stick low on space"); rec_lowpause=1;
-        snprintf(recerr,sizeof recerr,"paused: %ld MB free < %ld MB",rec_free_mb,rec_min_mb);
-        fprintf(stderr,"ndg_canrx rec: AUTO-PAUSED, stick free %ld MB < %ld MB\n",rec_free_mb,rec_min_mb);
-      } else if (rec_lowpause && rec_free_mb >= rec_min_mb*2){   /* hysteresis: need 2x the floor free before resuming */
-        rec_lowpause=0; recerr[0]=0; rec_open_part("RESUMED (space recovered)");
-        fprintf(stderr,"ndg_canrx rec: RESUMED, stick free %ld MB\n",rec_free_mb);
-      }
+  if (!(recpath[0] && !strcmp(want,recpath) && rec_active)){                           /* new path: (re)start */
+    rec_close("stop (new path)"); recerr[0]=0; rec_active=0;
+    if (!rec_path_ok(want)){ snprintf(recpath,sizeof recpath,"%s",want); snprintf(recerr,sizeof recerr,"refused: path not on USB (/media or /mnt)"); return; }
+    snprintf(recpath,sizeof recpath,"%s",want); rec_t0=now_ms(); rec_bytes=rec_frames=0; rec_part=0; rec_active=1; rec_wr_closed=0; rec_part_at=0;
+    memset(rec_busfr,0,sizeof rec_busfr); rr_f=rq_head; rr_b=0; rec_idle=0; rec_bps=-1; rec_lograte_t=0; rec_free_t=-100000;
+    rec_paused=pz; rr_t=now_ms(); if (!pz) rec_open_part("start"); rec_free(); return; }
+  if (pz && !rec_paused){ rec_close("PAUSED (hub)"); rec_paused=1; return; }               /* running or paused */
+  if (!pz && rec_paused){ rec_paused=0; recerr[0]=0; rec_open_part("RESUMED (hub)"); return; }
+  if (rec){
+    long t = now_ms();
+    while (rq_tail != rq_head && (t-rec_t0) - rq[rq_tail % RQN].t >= rec_hold_ms) rq_write_one();
+    if (rec){ fflush(rec);
+      if (ferror(rec)){ snprintf(recerr,sizeof recerr,"write error (stick removed?)"); rec_fclose(); nq_n=0; rq_tail=rq_head; }
+      else if (t - rec_sync_t >= 10000){ rec_sync_t = t; fsync(fileno(rec)); } } }   /* Oldcustard cdae7fe: <= 10 s lost at power-off */
+  rec_free(); rec_rate();
+  /* low-space auto-pause: stop writing before the stick fills so the session log/outputs always have room.
+     Resumes on its own once there is headroom again (e.g. after rotation files are pulled). Independent of the hub pause. */
+  if (!rec_paused && rec_free_mb >= 0){
+    if (!rec_lowpause && rec_free_mb < rec_min_mb){
+      rec_close("AUTO-PAUSED: stick low on space"); rec_lowpause=1;
+      snprintf(recerr,sizeof recerr,"paused: %ld MB free < %ld MB",rec_free_mb,rec_min_mb);
+      fprintf(stderr,"ndg_canrx rec: AUTO-PAUSED, stick free %ld MB < %ld MB\n",rec_free_mb,rec_min_mb);
+    } else if (rec_lowpause && rec_free_mb >= rec_min_mb*2){   /* hysteresis: need 2x the floor free before resuming */
+      rec_lowpause=0; recerr[0]=0; rec_open_part("RESUMED (space recovered)");
+      fprintf(stderr,"ndg_canrx rec: RESUMED, stick free %ld MB\n",rec_free_mb);
     }
-    return; }
-  rec_close("stop (new path)"); recerr[0]=0; rec_active=0;
-  if (!rec_path_ok(want)){ snprintf(recpath,sizeof recpath,"%s",want); snprintf(recerr,sizeof recerr,"refused: path not on USB (/media or /mnt)"); return; }
-  snprintf(recpath,sizeof recpath,"%s",want); rec_t0=now_ms(); rec_bytes=rec_frames=0; rec_part=0; rec_active=1;
-  memset(rec_busfr,0,sizeof rec_busfr); rr_t=now_ms(); rr_b=0; rec_bps=-1; rec_lograte_t=0; rec_free_t=-100000;
-  rec_paused=pz; if (!pz) rec_open_part("start"); rec_free(); }
-static void rec_frame(int i, uint32_t id, int eff, const uint8_t *d, int len){
-  if (!rec) return;
-  char l[96]; int n = eff ? snprintf(l,sizeof l,"%ld can%d %08X %d",now_ms()-rec_t0,i,id,len) : snprintf(l,sizeof l,"%ld can%d %03X %d",now_ms()-rec_t0,i,id,len);
-  for (int k=0;k<len;k++) n += snprintf(l+n,sizeof l-n," %02X",d[k]);
-  l[n++]='\n'; l[n]=0;
-  if (fputs(l,rec)<0){ snprintf(recerr,sizeof recerr,"write error"); fclose(rec); rec=NULL; return; }
-  rec_bytes+=n; rec_partbytes+=n; rec_frames++; if (i>=0 && i<NBUS) rec_busfr[i]++;
-  if (rec_partbytes > rec_max){ fprintf(rec,"# ndg_canrx rotate -> part %d\n",rec_part+1); fclose(rec); rec=NULL; rec_part++; rec_open_part("rotated"); } }
+  } }
 
-static void rec_note(const char *s){ if (rec){ fprintf(rec,"# %ld %s\n",now_ms()-rec_t0,s); } }
+/* ---------------------------------------------------------------- per-bus summary (stderr + recording) */
+static long bs_every = 300000, bs_t = -1, bs_f[NBUS]; static int bs_n;
+static void bus_summary(int force){
+  long t = now_ms(); if (bs_t < 0){ bs_t = t; return; }
+  long dt = t - bs_t;
+  if (!force){ long ev = (bs_n == 0 && bs_every > 10000) ? 10000 : bs_every; if (dt < ev) return; }   /* the first after 10 s */
+  for (int i = 0; i < NBUS; i++){ if (!busname[i][0]) continue;
+    int ids = 0; for (int id = 0; id < MAXID; id++) ids += seen[i][id]; for (int k = 0; k < neff; k++) ids += effif[k] == i;
+    char l[320]; snprintf(l, sizeof l, "bus %d %s: %.1f frames/s, %d IDs, FD %s, max payload %d B (last %ld s; %ld frames, %ld FD, since start)",
+                          i, busname[i], dt > 0 ? (busframes[i]-bs_f[i])*1000.0/dt : 0.0, ids, busfd[i] ? "yes" : "no", busmaxlen[i],
+                          dt/1000, busframes[i], busfd[i]);
+    fprintf(stderr,"ndg_canrx %s\n",l); rec_note(l); bs_f[i] = busframes[i]; }
+  bs_n++; bs_t = t; }
 
 /* ---------------------------------------------------------------- outputs */
 static void write_state(const char *state, long t){
@@ -755,6 +1061,7 @@ static void write_state(const char *state, long t){
   jstr(o,car_label); fprintf(o,",\"CARFAM\":\"%s\",\"CARCODE\":",car_fam<0?"?":famname[car_fam]); jstr(o,car_code);
   fprintf(o,",\"CANDB\":\"%s\",\"CARQ\":",cf<0?"?":famname[cf]); jstr(o,car_q);
   fprintf(o,",\"SRCSEL\":{\"CLIM\":\"%s\",\"SPD\":\"%s\",\"DTE\":\"%s\",\"ODO\":\"%s\"}", sel_clim, sel_spd, sel_dte, sel_odo);
+  fprintf(o,",\"FAST_SRC\":\"%s\",\"FAST_SEEN\":%d", fast_src(), fast_seen);
   th_json(o);
   for (int f=0; f<NFLD; f++){
     int g = out_map(f);
@@ -782,7 +1089,7 @@ static void write_state(const char *state, long t){
 }
 
 static const char *p_all = "/tmp/.ndg_canall.json", *p_db = "/tmp/.ndg_candb.json";
-static char bus_list[48];            /* "can0,can1,..." actually listening (live) or "replay" */
+static char bus_list[160];           /* "can0,can1,..." actually listening (live) or "replay" */
 static void write_all(long t){
   long now=now_ms();
   /* rate ring: snapshot counts each tick */
@@ -793,16 +1100,23 @@ static void write_all(long t){
   if (dbdirty){ write_db(p_db); dbdirty=0; }
   char tmp[512]; snprintf(tmp,sizeof tmp,"%s.tmp",p_all); FILE *o=fopen(tmp,"w"); if (!o) return;
   int nb[NBUS]={0}; for (int b=0;b<NBUS;b++) for (int id=0;id<MAXID;id++) nb[b]+=seen[b][id];
-  fprintf(o,"{\"T\":%ld,\"DBV\":%d,\"NB\":[%d,%d,%d,%d],\"BUSES\":",t,dbv,nb[0],nb[1],nb[2],nb[3]);
-  jstr(o,bus_list); fprintf(o,",\"BF\":[%ld,%ld,%ld,%ld]",busframes[0],busframes[1],busframes[2],busframes[3]);
+  fprintf(o,"{\"T\":%ld,\"DBV\":%d,\"NB\":[",t,dbv); for (int b=0;b<NBUS;b++) fprintf(o,"%s%d",b?",":"",nb[b]);
+  fprintf(o,"],\"BUSES\":"); jstr(o,bus_list);
+  fprintf(o,",\"BN\":["); for (int b=0;b<NBUS;b++){ if (b) fputc(',',o); jstr(o,busname[b]); }
+  fprintf(o,"],\"BF\":["); for (int b=0;b<NBUS;b++) fprintf(o,"%s%ld",b?",":"",busframes[b]);
+  fprintf(o,"],\"FDN\":["); for (int b=0;b<NBUS;b++) fprintf(o,"%s%ld",b?",":"",busfd[b]);
+  fprintf(o,"],\"ML\":["); for (int b=0;b<NBUS;b++) fprintf(o,"%s%d",b?",":"",busmaxlen[b]);
+  fputc(']',o);
   int cf=candb_fam();
   fprintf(o,",\"CAR\":{\"label\":"); jstr(o,car_label); fprintf(o,",\"fam\":\"%s\",\"code\":",car_fam<0?"?":famname[car_fam]); jstr(o,car_code);
   fprintf(o,",\"candb\":"); jstr(o,car_candb); fprintf(o,",\"candbfam\":\"%s\",\"framefam\":\"%s\",\"famn\":[%d,%d,%d],\"q\":",
           cf<0?"?":famname[cf], family()<0?"?":famname[family()], fam_n[0],fam_n[1],fam_n[2]); jstr(o,car_q);
   fprintf(o,",\"src\":"); jstr(o,car_src); fputc('}',o);
   fprintf(o,",\"REC\":{\"on\":%d,\"paused\":%d,\"active\":%d,\"path\":",rec!=NULL,rec_paused,rec_active);
-  jstr(o,recpath); fprintf(o,",\"bytes\":%ld,\"frames\":%ld,\"secs\":%ld,\"part\":%d,\"bf\":[%ld,%ld,%ld,%ld],\"bps\":%.0f,\"free_mb\":%ld,\"err\":",
-          rec_bytes,rec_frames,rec_active?(now-rec_t0)/1000:0,rec_part,rec_busfr[0],rec_busfr[1],rec_busfr[2],rec_busfr[3],rec_bps,rec_free_mb);
+  jstr(o,recpath); fprintf(o,",\"bytes\":%ld,\"frames\":%ld,\"secs\":%ld,\"part\":%d,\"bf\":[",
+          rec_bytes,rec_frames,rec_active?(now-rec_t0)/1000:0,rec_part);
+  for (int b=0;b<NBUS;b++) fprintf(o,"%s%ld",b?",":"",rec_busfr[b]);
+  fprintf(o,"],\"bps\":%.0f,\"idle\":%d,\"free_mb\":%ld,\"err\":",rec_bps,rec_idle,rec_free_mb);
   jstr(o,recerr); fprintf(o,"},\"R\":["); int first=1;
   for (int b=0;b<NBUS;b++) for (int id=0;id<MAXID;id++) if (seen[b][id]){
     build_key(b,id);
@@ -861,8 +1175,10 @@ static void chg_write(int force){
  *  0x57D) | rkw regen kW (= -motor when < 0, else 0) | ckw charging kW into the pack (0 when not charging) | ct charge type
  *  0 none / 1 AC / 2 DC (DC = 0x56A CF_Bms_FstCha or > 12 kW) | clw climate W (A/C + PTC, selected source) | hw heater W |
  *  ldw 12 V system (LDC) W. Unknown numbers are 0 with ok/age telling freshness; the slow JSON keeps the _OK/_SRC detail.
+ * tq motor torque (can1 0x201, Inster); without it (3D-High) the drive power kW (mkw: + driving, - regen), which spans about
+ *  the same range as N Sound's load scale (beckershoff 45a6cc9).
  * ap accelerator raw (can1 0x200 B4) | brk driver braking 0/1 (can1 0x394 B6 bit 7); -1 = not seen yet (N Sound).
- *  prnd gear selector raw (can1 0x490 B2 >> 4: 1 P, 2 R, 0 D, 3 N by the pattern; theory), -1 = not seen. */
+ *  prnd gear selector 0 D, 1 P, 2 R, 3 N (Inster can1 0x490 B2 >> 4, theory; 3D-High 0x036 B4 mapped, from a drive), -1 = not seen. */
 static double fv0(int f){ int g = out_map(f); return g >= 0 ? fv[g] : 0.0; }
 static void fast_power(FILE *o){
   int pok = fresh(BATT_KW); double bkw = ok(BATT_KW) ? fv[BATT_KW] : 0.0;
@@ -875,7 +1191,7 @@ static void fast_power(FILE *o){
             "\"okw\":%.2f,\"ook\":%d,\"dlk\":%.2f,\"rgl\":%d,\"tq\":%.1f,\"ap\":%d,\"brk\":%d,\"prnd\":%d}",
           pok, bkw, ok(BATT_V)?fv[BATT_V]:0.0, ok(BATT_A)?fv[BATT_A]:0.0, mkw, mkw < 0 ? -mkw : 0.0, chg ? -bkw : 0.0, ct, clw, hw, fv0(LDCW),
           ok(OTHER_KW)?fv[OTHER_KW]:0.0, ok(OTHER_KW) && now_ms()-ft[OTHER_KW] <= C1_FRESH_MS, ok(DLOSS_KW)?fv[DLOSS_KW]:0.0,
-          ok(REGEN_LVL)?(int)fv[REGEN_LVL]:-1, ok(MOTOR_NM)?fv[MOTOR_NM]:0.0, F.ok_ap?F.ap:-1, F.ok_brk?F.brk:-1, F.ok_prnd?F.prnd:-1); }
+          ok(REGEN_LVL)?(int)fv[REGEN_LVL]:-1, ok(MOTOR_NM)?fv[MOTOR_NM]:(ok(KW)?mkw:0.0), F.ok_ap?F.ap:-1, F.ok_brk?F.brk:-1, F.ok_prnd?F.prnd:-1); }
 
 /* POWER ACCOUNTING (e, FIELDS.md "Power accounting"). At every 0x595 frame:
  *   known = motor kW (0x524, else 0x57D) + (A/C + PTC [selected source] + LDC + battery heater) / 1000
@@ -942,110 +1258,116 @@ static void th_json(FILE *o){
     fputc('"', o); }
   fputc('}', o); }
 
+/* FAST_SRC: "fast" while a can1 10 Hz value (SPD1 speed, BATT_KW pack power, KW1 motor power) is fresh (<= 3 s),
+   "slow" while only the can0 values (SPD, KW, SOC) exist, "none" before any. FAST_SEEN: a fast frame has been seen. */
+static const char *fast_src(void){
+  if (fresh(SPD1) || fresh(BATT_KW) || fresh(KW1)) return "fast";
+  if (!fset[SPD] && !fset[KW] && !fset[SOC]) return "none";
+  return "slow"; }
+
+/* SIGTERM / SIGINT: close the recording cleanly (queued frames, notes and the closing line), then exit */
+static volatile sig_atomic_t g_stop;
+static void on_term(int s){ (void)s; g_stop = 1; }
+static void catch_term(void){
+  struct sigaction a; memset(&a,0,sizeof a); a.sa_handler = on_term;
+  sigaction(SIGTERM,&a,NULL); sigaction(SIGINT,&a,NULL); }
+
 /* FAST feed timing (N Sound latency): besides the 100 ms timer, the feed is rewritten as soon as a drive-input
-   frame arrives (can1 0x200 pedal, 0x201 torque, 0x202 regen, 0x394 brake, 0x4F1 speed; all 10 Hz), at most every 25 ms,
+   frame arrives (can1 0x200 pedal, 0x201 torque, 0x202 regen, 0x394 brake, 0x4F1 speed; all 10 Hz; on 3D-High the CLU speed
+   0x1AB, beckershoff c678971 - its value reaches the feed through the slow-SPD fallback in write_fast), at most every 25 ms,
    so a reader sees a new value ~0-25 ms after the frame instead of 0-100 ms. */
 static long g_fast_last = -1000;
-static void handle(int i, uint32_t id, int eff, const uint8_t *d, int len){
-  store(i,id,eff,d,len); rec_frame(i,id,eff,d,len); decode(i,id,eff,d,len); th_sample();
-  if (i == 1 && !eff && (id == 0x200 || id == 0x201 || id == 0x202 || id == 0x394 || id == 0x4F1)){
+static void handle(int i, uint32_t id, int eff, int fd, const uint8_t *d, int len){
+  if (len >= 0 && len <= MAXDL && i >= 0 && i < NBUS){ store(i,id,eff,fd,d,len); rec_frame(i,id,eff,fd,d,len); }
+  if (i < 0 || i > 1 || canN(busname[i]) != i) return;     /* only the car's can0/can1 are decoded */
+  decode(i,id,eff,d,len); flush_held(); th_sample();
+  if (i == 1 && !eff && (id == 0x200 || id == 0x201 || id == 0x202 || id == 0x394 || id == 0x4F1 || (id == 0x1AB && family() == 2))){
     long t = now_ms(); if (t - g_fast_last >= 25){ g_fast_last = t; write_fast(); } } }
+<<<<<<< HEAD
 static void tick(const char *state, long t){ read_srcconf(); read_carconf(); car_fw_eval(); car_eval(); rec_tick(); write_state(state,t); write_all(t); adas_tick(); chg_write(0); }
+=======
+static void tick(const char *state, long t){ read_srcconf(); read_carconf(); car_eval(); rec_tick(); write_state(state,t); write_all(t); adas_tick(); chg_write(0); bus_summary(0); }
+>>>>>>> upstream/develop
 
 /* ---------------------------------------------------------------- capture-file parsing (replay modes) */
-static int parse_line(const char *line, long *t, int *i, uint32_t *id, int *eff, uint8_t *d, int *len){
-  char ifn[16]; char idh[16]; int n=0;
+/* "<t_ms> <bus name> <id hex> <dlc | F<len>> <bytes...>"; the bus name gets its index (canN keeps N) */
+static int parse_line(const char *line, long *t, int *i, uint32_t *id, int *eff, int *fd, uint8_t *d, int *len){
+  char ifn[32], idh[16], ln[8]; int n=0;
   if (line[0]=='#') return 0;
-  if (sscanf(line,"%ld %15s %15s %d%n",t,ifn,idh,len,&n) < 4) return 0;
-  if (*len<0||*len>8) return 0;
-  memset(d,0,8); const char *p=line+n; int k;
+  if (sscanf(line,"%ld %31s %15s %7s%n",t,ifn,idh,ln,&n) < 4) return 0;
+  *fd = ln[0]=='F'; char *e; long l = strtol(ln + *fd, &e, 10);
+  if (*e || e == ln + *fd || l < 0 || l > (*fd ? 64 : 8)) return 0;
+  *len = (int)l; memset(d,0,MAXDL); const char *p=line+n; int k;
   for (k=0;k<*len;k++){ unsigned b; int m; if (sscanf(p," %2x%n",&b,&m)!=1) break; d[k]=(uint8_t)b; p+=m; }
   if (k!=*len) return 0;
-  *id=(uint32_t)strtoul(idh,NULL,16); *eff = strlen(idh)>3 || *id>0x7ff;
-  *i = (!strncmp(ifn,"can",3) && ifn[3]>='0' && ifn[3]<='9' && !ifn[4]) ? ifn[3]-'0' : 0;   /* canN -> N */
-  if (*i >= NBUS) return 0;
-  return 1; }
+  *id=(uint32_t)strtoul(idh,NULL,16); *eff = *id>0x7ff || strlen(idh)>3;
+  *i = bus_add(ifn);
+  return *i >= 0; }
 
 static int replay(const char *capf, const char *state){
   FILE *in=fopen(capf,"r"); if (!in){ perror(capf); return 1; }
-  char line[512]; long t=0; vclock=0;
-  long t_; int i; uint32_t id; int eff, len; uint8_t d[8];
+  replay_names(capf); vclock=0; read_carconf(); bus_summary(0);
+  char line[512]; long t=0;
+  long t_; int i; uint32_t id; int eff, fd, len; uint8_t d[MAXDL];
   long last_at=0;
   while (fgets(line,sizeof line,in)){
     if (line[0]=='#' && replay_epoch<0){ char *e=strstr(line,"epoch="); if (e) replay_epoch=atol(e+6); }
-    if (!parse_line(line,&t_,&i,&id,&eff,d,&len)) continue;
-    t=t_; vclock=t; store(i,id,eff,d,len); decode(i,id,eff,d,len); th_sample();
+    if (!parse_line(line,&t_,&i,&id,&eff,&fd,d,&len)) continue;
+    t=t_; vclock=t; store(i,id,eff,fd,d,len);
+    if (i < 2 && canN(busname[i]) == i){ decode(i,id,eff,d,len); flush_held(); th_sample(); }
     if (t-last_at>=250){ last_at=t; adas_tick(); }
   }
   adas_tick();
-  fclose(in); snprintf(bus_list,sizeof bus_list,"replay"); read_srcconf(); read_carconf(); car_eval(); write_state(state,t); write_all(t); chg_write(1); write_fast(); return 0;
+  fclose(in); snprintf(bus_list,sizeof bus_list,"replay"); read_srcconf(); read_carconf(); car_eval(); write_state(state,t); write_all(t); chg_write(1); write_fast();
+  bus_summary(1); return 0;
 }
 
 /* --timeline: offline analysis (host only). Same decoder; prints one TSV row per <step_ms> of capture time with every
  * field's value (blank if never seen, value+"~" if older than 3 s = stale). Never opens a socket. */
 static int timeline(const char *capf, long step){
   FILE *in=fopen(capf,"r"); if (!in){ perror(capf); return 1; }
-  char line[512]; long t_, next=0; int i; uint32_t id; int eff, len; uint8_t d[8]; vclock=0;
+  replay_names(capf); vclock=0; read_carconf();
+  char line[512]; long t_, next=0; int i; uint32_t id; int eff, fd, len; uint8_t d[MAXDL];
   printf("t_s"); for (int f=0;f<NFLD;f++) printf("\t%s",fname[f]); printf("\n");
   while (fgets(line,sizeof line,in)){
-    if (!parse_line(line,&t_,&i,&id,&eff,d,&len)) continue;
+    if (!parse_line(line,&t_,&i,&id,&eff,&fd,d,&len)) continue;
     while (t_ >= next){ vclock=next; printf("%.1f",next/1000.0);
       for (int f=0;f<NFLD;f++){ if (!fset[f]) { printf("\t"); continue; }
         printf("\t%g%s",fv[f], next-ft[f] > 3000 ? "~" : ""); }
       printf("\n"); next += step; }
-    vclock=t_; decode(i,id,eff,d,len); th_sample();
+    vclock=t_; store(i,id,eff,fd,d,len);
+    if (i < 2 && canN(busname[i]) == i){ decode(i,id,eff,d,len); flush_held(); th_sample(); }
   }
   fclose(in); return 0; }
 
 static void msleep(long ms){ if (ms<=0) return; struct timespec r={ms/1000,(ms%1000)*1000000L}; nanosleep(&r,NULL); }
 static int replay_live(const char *capf, const char *state, long loops){
   long t0=now_ms(), lastw=0, base=0;
-  snprintf(bus_list,sizeof bus_list,"replay");
+  snprintf(bus_list,sizeof bus_list,"replay"); replay_names(capf); catch_term();
   tick(state, 0);
-  for (long L=0; loops==0 || L<loops; L++){
+  for (long L=0; !g_stop && (loops==0 || L<loops); L++){
     FILE *in=fopen(capf,"r"); if (!in){ perror(capf); return 1; }
-    char line[512]; long t_, tmax=0; int i; uint32_t id; int eff, len; uint8_t d[8];
-    while (fgets(line,sizeof line,in)){
-      if (!parse_line(line,&t_,&i,&id,&eff,d,&len)) continue;
+    char line[512]; long t_, tmax=0; int i; uint32_t id; int eff, fd, len; uint8_t d[MAXDL];
+    while (!g_stop && fgets(line,sizeof line,in)){
+      if (!parse_line(line,&t_,&i,&id,&eff,&fd,d,&len)) continue;
       if (t_>tmax) tmax=t_;
       for (;;){ long due = t0 + base + t_; long now=now_ms();
         if (now-lastw >= 500){ lastw=now; tick(state, now-t0); }
         { static long lastf; if (now-lastf >= 100){ lastf=now; write_fast(); } }   /* replay-live: fast feed too (VM tests) */
-        if (now >= due) break; msleep(due-now < 50 ? due-now : 50); }
-      handle(i,id,eff,d,len);
+        if (now >= due || g_stop) break; msleep(due-now < 50 ? due-now : 50); }
+      handle(i,id,eff,fd,d,len);
     }
     fclose(in); base += tmax + 100;
   }
+  if (rec){ while (rq_tail != rq_head) rq_write_one(); nq_out(0, 1); if (rec) fflush(rec); }   /* everything queued is on disk */
   tick(state, now_ms()-t0); return 0;
 }
 
 /* ---------------------------------------------------------------- live receive-only path */
-static int open_rx(const char *ifn){
-  int s = socket(PF_CAN, SOCK_RAW, CAN_RAW); if (s < 0) return -1;
-  struct ifreq ifr; memset(&ifr,0,sizeof ifr); strncpy(ifr.ifr_name, ifn, IFNAMSIZ-1);
-  if (ioctl(s, SIOCGIFINDEX, &ifr) < 0) { close(s); return -1; }          /* GET index only (read-only ioctl) */
-  struct sockaddr_can a; memset(&a,0,sizeof a); a.can_family = AF_CAN; a.can_ifindex = ifr.ifr_ifindex;
-  if (bind(s, (struct sockaddr*)&a, sizeof a) < 0) { close(s); return -1; }
-  return s;
-}
-
-/* every receive-capable CAN interface present: /sys/class/net/canN, N = 0..NBUS-1 (read-only directory listing) */
-static int enum_buses(int fd[NBUS]){
-  int n=0; for (int i=0;i<NBUS;i++) fd[i]=-1;
-  DIR *d=opendir("/sys/class/net"); struct dirent *e;
-  if (d){ while ((e=readdir(d))){
-      const char *nm=e->d_name;
-      if (strncmp(nm,"can",3) || nm[3]<'0' || nm[3]>'9' || nm[4]) continue;
-      int i=nm[3]-'0'; if (i>=NBUS || fd[i]>=0) continue;
-      fd[i]=open_rx(nm);
-      fprintf(stderr,"ndg_canrx: %s %s\n", nm, fd[i]>=0?"listening (rx-only)":"unavailable");
-      if (fd[i]>=0){ n++; snprintf(bus_list+strlen(bus_list),sizeof bus_list-strlen(bus_list),"%s%.8s",bus_list[0]?",":"",nm); } }
-    closedir(d); }
-  if (!n) for (int i=0;i<2;i++){                     /* no sysfs listing: fall back to the two known names */
-    char nm[8]; snprintf(nm,sizeof nm,"can%d",i); fd[i]=open_rx(nm);
-    fprintf(stderr,"ndg_canrx: %s %s (fallback)\n", nm, fd[i]>=0?"listening (rx-only)":"unavailable");
-    if (fd[i]>=0){ n++; snprintf(bus_list+strlen(bus_list),sizeof bus_list-strlen(bus_list),"%s%.8s",bus_list[0]?",":"",nm); } }
-  return n; }
+static int sysfs_int(const char *ifn, const char *attr){
+  char p[128]; snprintf(p,sizeof p,"/sys/class/net/%s/%s",ifn,attr);
+  FILE *f=fopen(p,"r"); if (!f) return -1; int v=-1; if (fscanf(f,"%d",&v)!=1) v=-1; fclose(f); return v; }
+static int cmpname(const void *a, const void *b){ return strcmp((const char*)a,(const char*)b); }
 
 int main(int argc, char **argv){
   if (getenv("NDG_CANALL")) p_all=getenv("NDG_CANALL");
@@ -1056,8 +1378,12 @@ int main(int argc, char **argv){
   if (getenv("NDG_CANRECPAUSE")) p_recpause=getenv("NDG_CANRECPAUSE");
   if (getenv("NDG_RECMAX")) rec_max=atol(getenv("NDG_RECMAX"));
   if (getenv("NDG_RECMIN_MB")) rec_min_mb=atol(getenv("NDG_RECMIN_MB"));
+  if (getenv("NDG_RECWIN_MS") && atol(getenv("NDG_RECWIN_MS")) >= 500) rec_win_ms=atol(getenv("NDG_RECWIN_MS"));
+  if (getenv("NDG_RECHOLD_MS") && atol(getenv("NDG_RECHOLD_MS")) >= 0) rec_hold_ms=atol(getenv("NDG_RECHOLD_MS"));
+  if (getenv("NDG_BUSSUM_MS") && atol(getenv("NDG_BUSSUM_MS")) >= 500) bs_every=atol(getenv("NDG_BUSSUM_MS"));
   if (getenv("NDG_CHGJSON")) p_chg=getenv("NDG_CHGJSON");
   if (getenv("NDG_FAST")) p_fast=getenv("NDG_FAST");
+  rec_raw = getenv("NDG_LOG_RAW") && !strcmp(getenv("NDG_LOG_RAW"),"1");
   if (argc == 2 && !strcmp(argv[1],"--dump-db")) { dump_db(); return 0; }
   if (argc == 4 && !strcmp(argv[1],"--replay")) return replay(argv[2], argv[3]);
   if (argc == 4 && !strcmp(argv[1],"--timeline")) return timeline(argv[2], atol(argv[3]));
@@ -1065,35 +1391,71 @@ int main(int argc, char **argv){
   if (argc < 4) { fprintf(stderr,"usage: %s state.json capture|- secs\n       %s --replay capture state.json\n"
                   "       %s --replay-live capture state.json [loops]\n       %s --dump-db\n",argv[0],argv[0],argv[0],argv[0]); return 2; }
   const char *state=argv[1], *capf=argv[2]; long capsec=atol(argv[3]);
-  int fd[NBUS];
-  if (enum_buses(fd) == 0) return 1;
-  fprintf(stderr,"ndg_canrx: buses %s\n", bus_list);
+  /* every CAN interface present (sysfs type 280 = ARPHRD_CAN; a name canN if the type can't be read), canN first;
+     read-only directory listing. None found: can0/can1 by name. */
+  int fd[NBUS]; for (int i=0;i<NBUS;i++) fd[i]=-1;
+  char nm[32][16]; int nn=0, listed;
+  DIR *dd=opendir("/sys/class/net"); struct dirent *e;
+  if (dd){ while (nn < 32 && (e=readdir(dd))){
+      const char *s=e->d_name; if (s[0]=='.' || strlen(s) > 15) continue;
+      int ty=sysfs_int(s,"type"); if (ty != 280 && (ty >= 0 || canN(s) < 0)) continue;
+      snprintf(nm[nn++],16,"%s",s); }
+    closedir(dd); }
+  listed = nn;
+  if (!nn){ snprintf(nm[0],16,"can0"); snprintf(nm[1],16,"can1"); nn=2; }
+  qsort(nm,nn,16,cmpname);
+  const char *fb = listed ? "" : " (fallback)"; int nopen=0;
+  for (int pass=0; pass<2; pass++) for (int k=0;k<nn;k++){
+    int c=canN(nm[k]); if ((c >= 0 && c < NBUS) != (pass == 0)) continue;     /* pass 0: canN (keeps index N); pass 1: the rest */
+    int i=bus_add(nm[k]);
+    if (i < 0){ fprintf(stderr,"ndg_canrx: %s not opened: no free bus index (NBUS %d)\n",nm[k],NBUS); continue; }
+    int s=socket(PF_CAN, SOCK_RAW, CAN_RAW), fdon=-1;
+    if (s >= 0){
+      struct ifreq ifr; memset(&ifr,0,sizeof ifr); snprintf(ifr.ifr_name,sizeof ifr.ifr_name,"%.15s",nm[k]);
+      if (ioctl(s, SIOCGIFINDEX, &ifr) < 0){ close(s); s=-1; }                   /* GET index only (read-only ioctl) */
+      else { int one=1; fdon=setsockopt(s, SOL_CAN_RAW, CAN_RAW_FD_FRAMES, &one, sizeof one);   /* receive FD frames too */
+        struct sockaddr_can a; memset(&a,0,sizeof a); a.can_family=AF_CAN; a.can_ifindex=ifr.ifr_ifindex;
+        if (bind(s,(struct sockaddr*)&a,sizeof a) < 0){ close(s); s=-1; } } }
+    if (s < 0){ fprintf(stderr,"ndg_canrx: %s unavailable%s\n",nm[k],fb); busname[i][0]=0; fd[i]=-1; continue; }
+    fd[i]=s; int mtu=sysfs_int(nm[k],"mtu");
+    const char *role = (i < 2 && canN(busname[i]) == i) ? ", decoded" : ", recorded + explorer only";
+    fprintf(stderr,"ndg_canrx: bus %d = %s listening (rx-only)%s, CAN FD receive %s, mtu %d%s%s\n", i, nm[k], fb,
+            fdon == 0 ? "on" : "OFF (classic frames only)", mtu,
+            mtu == 72 ? " (FD-capable interface)" : mtu == 16 ? " (classic interface)" : "", role);
+    nopen++; size_t l=strlen(bus_list); snprintf(bus_list+l,sizeof bus_list-l,"%s%.15s",bus_list[0]?",":"",nm[k]); }
+  if (!nopen) return 1;
+  { char bm[200]; bus_map_str(bm,sizeof bm); fprintf(stderr,"ndg_canrx: buses %s (bus index: %s)\n", bus_list, bm); }
+  catch_term();
   FILE *cap = (strcmp(capf,"-") && capsec>0) ? fopen(capf,"w") : NULL;
   long t0=now_ms(), lastw=0;
   tick(state, 0);                                    /* start the always-on recording before the first frame */
-  for(;;){
+  while (!g_stop){
     fd_set r; FD_ZERO(&r); int mx=-1;
     for (int i=0;i<NBUS;i++) if (fd[i]>=0){ FD_SET(fd[i],&r); if (fd[i]>mx) mx=fd[i]; }
     struct timeval tv={0,100000}; /* c: 250 ms state cadence (live steering on the Speed page) */
     if (select(mx+1,&r,NULL,NULL,&tv) > 0){
       for (int i=0;i<NBUS;i++){
         if (fd[i]<0 || !FD_ISSET(fd[i],&r)) continue;
-        struct can_frame f; ssize_t n = recv(fd[i], &f, sizeof f, 0);
-        if (n != (ssize_t)sizeof f) continue;
+        struct canfd_frame f; ssize_t n = recv(fd[i], &f, sizeof f, 0);
+        int isfd;
+        if (n == (ssize_t)CANFD_MTU) isfd = 1; else if (n == (ssize_t)CAN_MTU) isfd = 0; else continue;
         if (f.can_id & (CAN_RTR_FLAG|CAN_ERR_FLAG)) continue;
         int eff = (f.can_id & CAN_EFF_FLAG) != 0;
         uint32_t id = eff ? (f.can_id & CAN_EFF_MASK) : (f.can_id & CAN_SFF_MASK);
-        int len = f.can_dlc>8?8:f.can_dlc;
+        int len = f.len; if (len > (isfd ? 64 : 8)) len = isfd ? 64 : 8;
         if (cap && now_ms()-t0 < capsec*1000){
-          if (eff) fprintf(cap,"%ld can%d %08X %d", now_ms()-t0, i, id, len);
-          else     fprintf(cap,"%ld can%d %03X %d", now_ms()-t0, i, id, len);
+          fprintf(cap, eff ? "%ld %s %08X " : "%ld %s %03X ", now_ms()-t0, busname[i], id);
+          fprintf(cap, isfd ? "F%d" : "%d", len);
           for (int k=0;k<len;k++) fprintf(cap," %02X", f.data[k]); fputc('\n',cap);
         } else if (cap){ fclose(cap); cap=NULL; }
-        handle(i, id, eff, f.data, len);
+        handle(i, id, eff, isfd, f.data, len);
       }
     }
     long t=now_ms();
     if (t-lastw >= 250){ lastw=t; tick(state, t-t0); }
     if (t - g_fast_last >= 100){ g_fast_last = t; write_fast(); }
   }
+  rec_close("stop (SIGTERM)");
+  fprintf(stderr,"ndg_canrx: stopped by signal\n");
+  return 0;
 }

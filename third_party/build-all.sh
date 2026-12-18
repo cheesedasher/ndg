@@ -11,7 +11,10 @@ bash "$M/can-tx/build_cantx.sh"
 bash "$M/n-sound/build_nsound.sh" || echo "WARN: N Sound host tests did not all pass (they need user namespaces) - the binaries are built"
 bash "$M/ev-model/build_ev_aa_model.sh"
 bash "$M/aa-cluster-tbt/build_aa_nav.sh"
+bash "$M/aa-cluster-tbt/build_navi_mute.sh"
 bash "$M/android-auto/native/build_aa_native.sh"
+sh "$M/carplay/build_iap2bt.sh"          # Rust (static musl): host cargo, else docker
+sh "$M/carplay/cpaac/build_cpaac.sh"     # CarPlay media-audio shim (debian:jessie + libopus 1.6.1)
 bash "$M/screen/native/build_wrec.sh"
 echo "== third party (upstream source)"
 sh "$R/third_party/build_dropbear.sh"

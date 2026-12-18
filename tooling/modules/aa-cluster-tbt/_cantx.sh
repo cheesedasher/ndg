@@ -1,12 +1,14 @@
 # Shared helper (sourced; not a menu entry) for 58 = the AA turn-by-turn follower (CANService nav-follow: cluster frames
 # while AA_CLUSTER_TBT=1 and live AA guidance, Maps preconditioning while AA_PRECOND=1/2) and, in the full build with the hand-test
 # page, its hand-test taps. Deliberately does NOT source _common.sh:
-# STOP must run instantly (no session-bus probing, no RESULT_ dir). RAM-only: the binary is staged to an exec tmpfs.
+# STOP must run instantly (no session-bus probing, no per-run log folder). RAM-only: the binary is staged to an exec tmpfs.
 # The ONLY transmitter is bin/CANService (hard-coded ID allowlist + parked interlock + rate limit inside the binary).
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# privacy: CANService logs street / destination / charger names and TP text bytes only with the stick setting LOG_RAW=1
+[ -n "${NDG_LOG_RAW:-}" ] || NDG_LOG_RAW=$(sed -n 's/^LOG_RAW=\([0-9]*\).*/\1/p' /tmp/.ndg_settings.conf 2>/dev/null | head -n 1); export NDG_LOG_RAW
 NDG_DIR="${NDG_DIR:-$(cd "$(dirname "$0")" && pwd)}"; NDG_CODE="$(cd "$NDG_DIR/../.." && pwd)" # code (RAM copy since)
 USB_ROOT="${USB_ROOT:-$(cat /tmp/.ndg_stick_dir 2>/dev/null)}"; [ -n "$USB_ROOT" ] || USB_ROOT="$NDG_CODE"   # the stick (the frame log)
-EXP_CANSERVICE=48e8b5f71db588de609a98ff2db7f2c639e23d46c9442248923317a19e5013e8   # rewritten by build_cantx.sh
+EXP_CANSERVICE=dfe0af09dc9e6624d217196b9f1f56043fdbefb2d38e59df9f5e0281ca020fc7   # rewritten by build_cantx.sh
 PARAMDIR=/tmp/.ndg_tap/cantx          # page -> tap parameters (atime channel; inside the strictatime tap tmpfs)
 HOLDPID=/tmp/.ndg_cantx.hold.pid; WATCHPID=/tmp/.ndg_cantx.watch.pid
 ts(){ date +%H:%M:%S 2>/dev/null || cut -d. -f1 /proc/uptime; }

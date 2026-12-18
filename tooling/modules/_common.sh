@@ -21,13 +21,15 @@ OUT=""; _ss=$(cat /tmp/.ndg_session_dir 2>/dev/null)
 case "$_ss" in "$LOGROOT"/logs/*) [ -d "$_ss" ] && OUT="$_ss/$MOD-$(date +%H%M%S 2>/dev/null || cut -d. -f1 /proc/uptime)";; esac
 [ -n "${OUT:-}" ] || OUT="$LOGROOT/logs/$TS-$MOD"
 mkdir -p "$OUT" 2>/dev/null; L="$OUT/log.txt"
+# privacy filter (ndg_scrub / ndg_scrub_cp / ndg_hash / ndg_raw): anything that can carry an identifier goes through it
+. "$NDG_MODS/_privacy.sh" 2>/dev/null || { ndg_raw(){ return 1; }; ndg_scrub(){ cat >/dev/null; echo "(not logged: privacy filter missing)"; }; ndg_scrub_cp(){ return 1; }; ndg_scrub_tree(){ return 0; }; ndg_hash(){ echo "id#?"; }; }
 ts(){ date +%H:%M:%S 2>/dev/null || cut -d. -f1 /proc/uptime; }
 # car busybox has NO `timeout` applet -> shell-watchdog fallback so T actually caps (a no-op would let a
 # blocking call hang the whole module/payload). See payload.sh for the rationale.
 if command -v timeout >/dev/null 2>&1; then T(){ _t=$1; shift; timeout "$_t" "$@"; }
-else T(){ _t=$1; shift; "$@" & _tp=$!; ( sleep "$_t"; kill -9 "$_tp" 2>/dev/null ) >/dev/null 2>&1 & _tw=$!; wait "$_tp" 2>/dev/null; _tr=$?; kill "$_tw" 2>/dev/null; return "$_tr"; }; fi
+else T(){ _t=$1; shift; "$@" & _tp=$!; ( sleep "$_t"; kill -9 "$_tp" 2>/dev/null ) >/dev/null 2>&1 & _tw=$!; wait "$_tp" 2>/dev/null; _tr=$?; { kill "$_tw"; wait "$_tw"; } >/dev/null 2>&1; return "$_tr"; }; fi   # reap the killed watchdog under a redirect: no "Terminated (sleep ...; kill -9 ...)" job notice in the logs
 sec(){ echo "===== $* [$(ts)] =====" >>"$L"; sync 2>/dev/null; }
-run(){ _t=$1; shift; echo "+ $*" >>"$L"; T "$_t" "$@" >>"$L" 2>&1; echo "  rc=$? [$(ts)]" >>"$L"; }
+run(){ _t=$1; shift; echo "+ $*" >>"$L"; T "$_t" "$@" >>"$L" 2>&1; _rr=$?; echo "  rc=$_rr [$(ts)]" >>"$L"; return "$_rr"; }   # returns the command's rc (was always 0: `run ... || STOP` never fired)
 # app/session bus (appphev, vbtd and other vendor services live here, NOT --system). /tmp/session_appmgr* is
 # often absent in our context -> fall back to a running session-bus app's /proc environ.
 # Pick a session-bus address that ACTUALLY CONNECTS. /tmp/session_appmgr can be STALE (address is set

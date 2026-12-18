@@ -129,8 +129,8 @@ Item {
             if ((r = /(\d+) km (\d+) min/.exec(d))) return "▲ 0x558 " + r[1] + " km / " + r[2] + " min"
             return "▲ " + id + " " + d.replace(/ #\d+/, "").replace(/ \(.*$/, "")
         }
-        if (m.indexOf("REFUSED") === 0) { i = m.indexOf(": "); return "✕ refused" + (i > 0 ? ": " + m.substr(i + 2) : "") }
-        if (m.indexOf("BUSY") === 0) return "✕ busy: the Android Auto cluster follower holds the sender (stop guidance or switch it off first)"
+        if (m.indexOf("REFUSED") === 0) { i = m.indexOf(": "); return "× refused" + (i > 0 ? ": " + m.substr(i + 2) : "") }
+        if (m.indexOf("BUSY") === 0) return "× busy: the Android Auto cluster follower holds the sender (stop guidance or switch it off first)"
         if (m.indexOf("nav-follow: BUSY") === 0) return "AA follower paused: a test here is sending"
         if (m.indexOf("nav-follow: GO") === 0) return "AA follower: guidance found, sending"
         if (m.indexOf("nav-follow: STOP") === 0) return "AA follower: guidance ended → cluster cleared"
@@ -143,7 +143,7 @@ Item {
             return "START precond · " + (connNames[+r[2]] || r[2]) + " · " + r[3] + " km / " + r[4] + " min · " + r[6] + " min"
         if ((r = /^precond live: 0x558 now (\d+) km \/ (\d+) min/.exec(m))) return "live · km/min → " + r[1] + " / " + r[2] + " (next 0x558)"
         if ((r = /^precond live: status \d conn \d -> (\d) conn (\d)/.exec(m))) return "live · " + (r[1] === "2" ? "connector → " + (connNames[+r[2]] || r[2]) : "no station") + " (one new 0x227)"
-        if (m.indexOf("precond live: UPDATE") === 0) return m.indexOf("ignored") > 0 ? "✕ UPDATE ignored (bad picks)" : "UPDATE · timer restarted"
+        if (m.indexOf("precond live: UPDATE") === 0) return m.indexOf("ignored") > 0 ? "× UPDATE ignored (bad picks)" : "UPDATE · timer restarted"
         if (m.indexOf("precond:") === 0 || m.indexOf("nav hold:") === 0) return ""          // repeats the line above
         if (m.indexOf("nav-params") === 0 || m.indexOf("nav-demo-params") === 0) { i = m.indexOf(": "); return "START nav · " + m.substr(i + 2) }
         return m
@@ -302,7 +302,7 @@ Item {
                         property string s: pg.logRaw ? modelData : modelData.s
                         Text { id: lt; width: parent.width; wrapMode: Text.WrapAnywhere; maximumLineCount: li.open ? 40 : 2; elide: Text.ElideRight
                                font.family: "HKMC_FONT_R"; font.pixelSize: pg.logRaw ? 14 : 17
-                               color: li.s.indexOf("REFUSED") >= 0 || li.s.indexOf("ERROR") >= 0 || li.s.indexOf("✕") === 0 || li.s.indexOf("BUSY") >= 0 ? "#F07A6A"
+                               color: li.s.indexOf("REFUSED") >= 0 || li.s.indexOf("ERROR") >= 0 || li.s.indexOf("×") === 0 || li.s.indexOf("BUSY") >= 0 ? "#F07A6A"
                                     : li.s.indexOf("SENT") >= 0 || li.s.indexOf("▲") === 0 ? "#A3D9B1"
                                     : li.s.indexOf("START") === 0 || li.s.indexOf("STOP") === 0 ? "#F4F5F6" : "#8A8F96"
                                text: pg.logRaw ? modelData : (modelData.t + "  " + (li.open && modelData.full ? modelData.full : modelData.s) + (modelData.n > 1 ? "  ×" + modelData.n : "")) }

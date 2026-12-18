@@ -7,9 +7,9 @@ echo "== 1. profile library =="
 n=$("$B" list | wc -l); [ "$n" = 8 ] && ok "8 profiles: $("$B" list | cut -f2 | tr '\n' ',' | sed 's/,$//')" || ko "profiles: $n"
 echo "== 2. demo render per profile: loudness matched (v3 level: 50 % ~ twice the old 100 %), under the limiter ceiling, gearbox active =="
 for i in 0 1 2 3 4 5 6 7; do
-  NS_SETTINGS=/nonexistent "$B" render demo "$T/d$i.wav" $i 2> "$T/d$i.txt"
+  NS_SETTINGS=/nonexistent NSOUND_POPS=1 "$B" render demo "$T/d$i.wav" $i 2> "$T/d$i.txt"
   rms=$(num rms "$T/d$i.txt"); pk=$(num peak "$T/d$i.txt"); sh=$(num shifts "$T/d$i.txt")
-  awk -v r="$rms" -v p="$pk" 'BEGIN{exit !(r>0.24 && r<0.34 && p<0.96)}' && { [ "$i" = 7 ] || [ "${sh%.*}" -ge 6 ]; } \
+  awk -v r="$rms" -v p="$pk" 'BEGIN{exit !(r>0.24 && r<0.42 && p<0.96)}' && { [ "$i" = 7 ] || [ "${sh%.*}" -ge 6 ]; } \
     && ok "profile $i: rms $rms peak $pk shifts $sh" || ko "profile $i: rms $rms peak $pk shifts $sh"
 done
 [ "$(stat -c %s "$T/d0.wav")" = $((44 + 40*48000*4)) ] && ok "WAV size = 40 s stereo 16-bit 48 kHz" || ko "wav size $(stat -c %s "$T/d0.wav")"
@@ -22,8 +22,8 @@ NS_SETTINGS=/nonexistent NSOUND_POPS=2 "$B" render demo "$T/p2.wav" 0 2> "$T/p2.
 [ "${n2%.*}" -gt "${n1%.*}" ] && ok "NSOUND_POPS=2 (wild) $n2 bangs > mild $n1" || ko "wild $n2 mild $n1"
 NS_SETTINGS=/nonexistent NSOUND_SHIFTS=0 "$B" render demo "$T/s0.wav" 0 2> "$T/s0.txt"; n=$(num shifts "$T/s0.txt")
 [ "$n" = 0 ] && ok "NSOUND_SHIFTS=0 -> one long gear (0 shifts)" || ko "shifts=0 gave $n"
-printf '# x\nNSOUND_PROFILE=3\nNSOUND_VOL=70\nOTHER=1\n' > "$T/set.conf"
-NS_SETTINGS="$T/set.conf" "$B" render demo "$T/sp.wav" 2> "$T/sp.txt"; grep -q "profile 3 I5 turbo" "$T/sp.txt" && ok "settings file read (NSOUND_PROFILE=3 mid-file)" || ko "$(cat "$T/sp.txt")"
+printf '# x\nNSOUND_PROFILE=1\nNSOUND_VOL=70\nOTHER=1\n' > "$T/set.conf"
+NS_SETTINGS="$T/set.conf" "$B" render demo "$T/sp.wav" 2> "$T/sp.txt"; grep -q "profile 1 V8" "$T/sp.txt" && ok "settings file read (NSOUND_PROFILE=1 mid-file, not the default 3)" || ko "$(cat "$T/sp.txt")"
 echo "== 4. real drive (g3, 395-465 s: held left paddle = regen 1-2-3-4 at 427.4 s) =="
 NS_SETTINGS=/nonexistent NS_RENDER_LOG="$T/dr.log" "$B" render "$HERE/test/drive_g3_395_465.tsv" "$T/dr.wav" 0 2> "$T/dr.txt"
 np=$(grep -c "paddle" "$T/dr.log"); grep -q "downshift 2 (paddle)" "$T/dr.log" && ok "paddle downshifts on the real regen steps ($(grep -o 'downshift [0-9] (paddle)' "$T/dr.log" | sort -u | tr '\n' ' '))" || ko "no paddle shifts: $(cat "$T/dr.txt")"
@@ -65,7 +65,7 @@ sleep 1.2; for v in 0 3; do echo p > "$CH/NSOUND_PROFILE_$v"; done; sleep 1.1; c
 grep -q '"pf":"I5 turbo"' "$ST" && ok "a hub pick (choice file newer than the settings) switches the engine within ~1 s" || ko "pick: $(grep -o '"pf":"[^"]*"' "$ST")"
 rm -f "$T/roll"; sleep 2.5; [ "$(st)" = auto-stop ] || ko "did not stop (creep test)"; touch "$T/creep"; sleep 1
 [ "$(st)" = run ] && grep -q "start (drive torque)" "$T/v2.err" && ok "creep torque in D (12 Nm at 0 km/h, brake released) wakes the engine" || ko "creep wake: $(st)"; rm -f "$T/creep"
-grep -q "sum: st" "$T/v2.err" && grep -q "^ndg_nsound run: profile" "$T/v2.err" && ok "diagnostics: header + 10 s summary lines on stderr (the stick log)" || ko "diag $(head -3 "$T/v2.err")"
+grep -q "sum: .*| st " "$T/v2.err" && grep -q "^ndg_nsound run: profile" "$T/v2.err" && ok "diagnostics: header + 10 s summary lines on stderr (the stick log)" || ko "diag $(head -3 "$T/v2.err")"
 kill -TERM $SP; wait $SP; rm -f "$T/feed.on"; wait $FP 2>/dev/null
 for f in 1 2 3; do printf 'NSOUND_FLY=%s\n' $f > "$T/f.conf"; NS_SETTINGS="$T/f.conf" NS_RENDER_LOG="$T/f$f.log" "$B" render demo "$T/f.wav" 0 2>/dev/null
   eval r$f=$(awk '$1>=5.9 && $1<6.0 {print $3; exit}' "$T/f$f.log"); done
@@ -106,12 +106,31 @@ x = struct.unpack('<%dh' % (len(d) // 2), d)[::2]; print('%.4f' % math.sqrt(sum(
 PY
 done
 awk -v a="$(cat "$T/s0.rms")" -v b="$(cat "$T/s2.rms")" 'BEGIN{exit !(a > b * 1.5)}' && ok "start: instant is up to level in the first 0.4 s ($(cat "$T/s0.rms")), starter is still cranking ($(cat "$T/s2.rms"))" || ko "start styles not distinct: instant $(cat "$T/s0.rms") starter $(cat "$T/s2.rms")"
-n0=$(NSOUND_LIFT=0 NS_SETTINGS=/nonexistent "$B" render "$T/g.tsv" "$T/l0.wav" 0 2>&1 | sed -n 's/.*pops \([0-9]*\).*/\1/p')
-n2=$(NSOUND_LIFT=2 NS_SETTINGS=/nonexistent "$B" render "$T/g.tsv" "$T/l2.wav" 0 2>&1 | sed -n 's/.*pops \([0-9]*\).*/\1/p')
+n0=$(NSOUND_POPS=1 NSOUND_LIFT=0 NS_SETTINGS=/nonexistent "$B" render "$T/g.tsv" "$T/l0.wav" 0 2>&1 | sed -n 's/.*pops \([0-9]*\).*/\1/p')
+n2=$(NSOUND_POPS=1 NSOUND_LIFT=2 NS_SETTINGS=/nonexistent "$B" render "$T/g.tsv" "$T/l2.wav" 0 2>&1 | sed -n 's/.*pops \([0-9]*\).*/\1/p')
 [ "${n2:-0}" -gt "${n0:-0}" ] && ok "crackle sensitivity: any lift $n2 pops > hard lifts only $n0 (gentle 70/120 pedal drive)" || ko "LIFT has no effect: $n0 vs $n2"
 # v3.1 (on-car: parked revving, 0 pops all session): blips in P must crackle on lift-off
 awk 'BEGIN{for(t=0;t<12000;t+=50){ap=0;u=t%2000;if(t>1000&&u<600)ap=110;printf "%d\t0\t0\t0\t2\t%d\t0\t0\t1\n",t,ap}}' > "$T/rev.tsv"
 r1=$(NSOUND_POPS=1 NS_SETTINGS=/nonexistent "$B" render "$T/rev.tsv" "$T/rv1.wav" 0 2>&1 | sed -n 's/.*pops \([0-9]*\).*/\1/p')
 r3=$(NSOUND_POPS=3 NS_SETTINGS=/nonexistent "$B" render "$T/rev.tsv" "$T/rv3.wav" 0 2>&1 | sed -n 's/.*pops \([0-9]*\).*/\1/p')
 [ "${r1:-0}" -ge 5 ] && [ "${r3:-0}" -gt $((r1 * 3)) ] && ok "parked rev blips crackle on lift-off: mild $r1, race $r3 pops" || ko "parked revs: mild $r1 race $r3 pops"
+echo "== 8. v3.3: punch, headroom, cruise =="
+r0=$(NS_SETTINGS=/nonexistent NSOUND_VOL=100 NSOUND_PUNCH=0 "$B" render demo "$T/u0.wav" 3 2>&1 | sed -n 's/.*rms \([0-9.]*\).*/\1/p')
+r3=$(NS_SETTINGS=/nonexistent NSOUND_VOL=100 NSOUND_PUNCH=3 "$B" render demo "$T/u3.wav" 3 2>&1 | sed -n 's/.*rms \([0-9.]*\).*/\1/p')
+awk -v a="$r0" -v b="$r3" 'BEGIN{exit !(b > a * 1.4)}' && ok "punch 3 is denser / louder at 100 %: rms $r3 vs $r0 (punch 0)" || ko "punch: $r3 vs $r0"
+p6=$(NS_SETTINGS=/nonexistent NSOUND_VOL=100 NSOUND_HEADROOM=6 "$B" render demo "$T/h6.wav" 3 2>&1 | sed -n 's/.*peak \([0-9.]*\).*/\1/p')
+awk -v p="$p6" 'BEGIN{exit !(p < 0.50)}' && ok "NSOUND_HEADROOM=6 keeps the peak under -6 dBFS ($p6)" || ko "headroom 6: peak $p6"
+awk 'BEGIN{print "# t_ms\tspd\ttq\tmkw\trgl\tap\tbrk\tlon"; for (i = 0; i < 40000; i += 50){ t = i / 1000
+  if (t < 20){ s = 80; a = 22; q = 40 } else if (t < 24){ s = 80 + (t - 20) * 5; a = 70; q = 160 } else { s = 100; a = 25; q = 50 }
+  print i "\t" s "\t" q "\t" q * s / 400 "\t1\t" a "\t0\t0" } }' > "$T/cr.tsv"
+for c in 0 10; do NS_SETTINGS=/nonexistent NSOUND_CRUISE_S=$c NSOUND_CRUISE_PCT=50 NS_RENDER_LOG="$T/cr$c.log" "$B" render "$T/cr.tsv" "$T/cr$c.wav" 3 2>/dev/null; done
+grep -q 'cruise: quieter' "$T/cr10.log" && ! grep -q 'cruise: quieter' "$T/cr0.log" && ok "cruise: quieter after 10 s steady (and never with NSOUND_CRUISE_S=0)" || ko "cruise event missing"
+lv(){ python3 -c "import sys,wave,array,math
+w=wave.open(sys.argv[1]);a=array.array('h',w.readframes(w.getnframes()))[0::2];v=a[int(sys.argv[2])*48000:int(sys.argv[3])*48000]
+print(round(10*math.log10(sum(t*t for t in v)/len(v)/32768**2),1))" "$@"; }
+if command -v python3 >/dev/null; then
+  q0=$(lv "$T/cr0.wav" 16 20); q1=$(lv "$T/cr10.wav" 16 20); u0=$(lv "$T/cr0.wav" 20 24); u1=$(lv "$T/cr10.wav" 20 24)
+  awk -v a="$q0" -v b="$q1" -v c="$u0" -v d="$u1" 'BEGIN{exit !(a - b > 3 && c - d < 1.5)}' \
+    && ok "cruise: ${q0} -> ${q1} dB at a steady 80 km/h, back up when accelerating (${u0} vs ${u1})" || ko "cruise levels: steady $q0/$q1 accel $u0/$u1"
+fi
 rm -rf "$T"; echo "== $P passed, $F failed =="; [ $F = 0 ]

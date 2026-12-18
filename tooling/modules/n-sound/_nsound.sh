@@ -29,30 +29,42 @@ ns_log_open(){
   [ -f /tmp/.ndg_nousb ] && { mkdir -p /tmp/.ndg_nolog; NS_SESS=/tmp/.ndg_nolog; }   # stick pulled: RAM (4 MB tmpfs)
   mkdir -p "$NS_SESS/nsound" 2>/dev/null; NS_L="$NS_SESS/nsound/nsound_$(date +%H%M%S 2>/dev/null || cut -d. -f1 /proc/uptime).log"; }
 ns_lg(){ echo "[$(date +%H:%M:%S 2>/dev/null)] $*" >> "${NS_L:-/dev/null}"; }
+# LIVE LOG IN RAM (on-car: aplay underruns = crackle). The synth's and aplay's stderr used to go straight to the stick; a
+# slow vfat write (the CAN recorder writes there too) blocked the synth mid-block, its 4 KB pipe ran dry and aplay
+# underran. Now they append to a RAM file; ns_flush (a background copier every 10 s, and the stop) appends the new part to
+# the stick log. Capped: past 1 MB the RAM file is emptied after a copy.
+NS_RL=/tmp/.ndg_nsound_live.log; NS_RLOFF=/tmp/.ndg_nsound_live.off; NS_RLDST=/tmp/.ndg_nsound_live.dst
+ns_flush(){
+  [ -f "$NS_RL" ] || return 0; d=$(cat "$NS_RLDST" 2>/dev/null); [ -n "$d" ] || return 0
+  sz=$(wc -c < "$NS_RL" 2>/dev/null); off=$(cat "$NS_RLOFF" 2>/dev/null); case "$off" in ''|*[!0-9]*) off=0;; esac
+  [ "${sz:-0}" -lt "$off" ] && off=0
+  [ "${sz:-0}" -gt "$off" ] && tail -c +$((off+1)) "$NS_RL" 2>/dev/null | head -c $((sz-off)) >> "$d" 2>/dev/null
+  if [ "${sz:-0}" -gt 1048576 ]; then : > "$NS_RL"; echo 0 > "$NS_RLOFF"; else echo "${sz:-0}" > "$NS_RLOFF"; fi; }
 
-# AUDIO PATH (on-car): the head unit only opens its own audio output to the amplifier while one of ITS sources
-# plays (FM radio is in the tuner/amp, so our mix was muted; Sounds of Nature made it audible). NSOUND_SON=1 (default): while
-# N Sound runs, the 11 Sounds of Nature tracks are bind-mounted over by a silent OGG (RAM-only, /app stays untouched), so
-# Media > Sounds of Nature = an open output carrying only the engine; the volume knob scales it. Undone on stop/unplug.
-NS_SON_DIR=/app/share/AppMediaPlayer/SoundOfNature; NS_BINDS=/tmp/.ndg_nsound_binds; NS_SIL=/tmp/.ndg_nsound_silence.ogg
+# AUDIO PATH (on-car): the head unit only opens its own audio output to the amplifier while one of ITS sources plays (FM
+# radio is in the tuner/amp, so our mix is muted under it). Normally that source is Bluetooth / Android Auto / USB music,
+# and the engine mixes over it. NSOUND_SILENCE=1 (OFF by default; the older NSOUND_SON key is retired): while N Sound
+# runs, the 11 Sounds of Nature tracks are bind-mounted over by a silent OGG (bin/ndg_silence.ogg, RAM-only, /app stays
+# untouched), so Media > Sounds of Nature = an open output carrying only the engine. Undone on stop/unplug.
+NS_SON_DIR=${NS_SON_DIR:-/app/share/AppMediaPlayer/SoundOfNature}; NS_BINDS=/tmp/.ndg_nsound_binds; NS_SIL=/tmp/.ndg_nsound_silence.ogg
 ns_son_on(){
-  [ "$(ns_setv NSOUND_SON)" = 0 ] && return 0
-  [ -d "$NS_SON_DIR" ] && [ -f "$NS_USB/bin/ndg_silence.ogg" ] || { ns_lg "quiet Sounds of Nature: skipped (no tracks dir or no bin/ndg_silence.ogg)"; return 0; }
+  [ "$(ns_setv NSOUND_SILENCE)" = 1 ] || { ns_lg "silent Sounds of Nature: off (NSOUND_SILENCE=1 turns it on)"; return 0; }
+  [ -d "$NS_SON_DIR" ] && [ -f "$NS_USB/bin/ndg_silence.ogg" ] || { ns_lg "silent Sounds of Nature: skipped (no tracks dir or no bin/ndg_silence.ogg)"; return 0; }
   cp "$NS_USB/bin/ndg_silence.ogg" "$NS_SIL" 2>/dev/null || return 0
   n=0; for f in "$NS_SON_DIR"/*.ogg; do [ -f "$f" ] || continue; grep -q " $f " /proc/mounts && continue
     if mount --bind "$NS_SIL" "$f" 2>/dev/null; then echo "$f" >> "$NS_BINDS"; n=$((n+1)); [ -f /tmp/.ndg_menu.state ] && echo "$f" >> /tmp/.ndg_menu.state; fi; done
-  ns_lg "quiet Sounds of Nature: $n tracks now silent (pick Media > Sounds of Nature so the head unit opens its audio output)"; }
+  ns_lg "silent Sounds of Nature: $n tracks now silent (pick Media > Sounds of Nature so the head unit opens its audio output)"; }
 ns_son_off(){ [ -f "$NS_BINDS" ] || return 0
   while read -r f; do [ -n "$f" ] && { umount "$f" 2>/dev/null || umount -l "$f" 2>/dev/null; }; done < "$NS_BINDS"; rm -f "$NS_BINDS" "$NS_SIL"; }
 
 # AUDIO OVERLAY (the maintainer approved late; dev/AGENTS.md): NSOUND_MIX 1 = the navigation overlay channel (0x01: plays over
 # any source, like nav prompts; output navi_mixer = the car's navigation volume), 2 = the Android Auto media-mixing channel (0x40;
 # output main_mixer). bin/AppTestAgent holds the channel (MICOM com.lge.car.micom.audio.SetAudioMixingCHChange [ch,1], re-asserted
-# every 5 s because the AudioManager closes the nav channel after each real prompt) and sends [ch,0] when stopped. 0 = off (Sounds of Nature).
+# every 5 s because the AudioManager closes the nav channel after each real prompt) and sends [ch,0] when stopped. 0 = off (media mix).
 NS_ATPID=/tmp/.ndg_nsound_at.pid
 ns_mix_on(){
   # on-car: both channels behave like the voice-prompt channel (duck/mute what is under; AA media stayed dead after a
-  # Stop). 2 (AA mix) is retired; 1 stays as an experimental option; 0 (media mix + silent Sounds of Nature) is the default.
+  # Stop). 2 (AA mix) is retired; 1 stays as an experimental option; 0 (media mix) is the default.
   case "$(ns_setv NSOUND_MIX)" in 1) NS_MCH=0x01; NS_DEV=navi_mixer;; *) return 1;; esac
   [ -f "$NS_USB/bin/AppTestAgent" ] || { ns_lg "overlay: bin/AppTestAgent missing on the stick -> Sounds of Nature method"; return 1; }
   cp "$NS_USB/bin/AppTestAgent" "$NS_STG/AppTestAgent" && chmod 700 "$NS_STG/AppTestAgent" || return 1   # basename must stay AppTestAgent
@@ -69,7 +81,8 @@ ns_stop(){   # fade out (SIGTERM -> the synth fades 0.3 s and exits; aplay drain
   i=0; while [ $i -lt 16 ] && [ -n "$(ns_synth_pids)" ]; do ns_nap; i=$((i+1)); done   # the engine winds down ~1.3 s + reverb tail
   for p in $(ns_synth_pids); do kill -9 "$p" 2>/dev/null; done
   sp=$(cat "$NS_PIDF" 2>/dev/null); [ -n "$sp" ] && [ -d "/proc/$sp" ] && kill "$sp" 2>/dev/null
-  rm -f "$NS_PIDF"; ns_son_off; ns_mix_off; ns_st "off: stopped $(date +%H:%M:%S 2>/dev/null)"; }
+  cp_=$(cat /tmp/.ndg_nsound_cp.pid 2>/dev/null); [ -n "$cp_" ] && kill "$cp_" 2>/dev/null; rm -f /tmp/.ndg_nsound_cp.pid
+  rm -f "$NS_PIDF"; ns_son_off; ns_mix_off; ns_flush; ns_st "off: stopped $(date +%H:%M:%S 2>/dev/null)"; }
 
 ns_start(){
   NS_MODE=${1:-run}; NS_SECS=${2:-}
@@ -86,20 +99,36 @@ ns_start(){
   command -v aplay >/dev/null 2>&1 || { ns_st "error: aplay not found"; return 3; }
   mkdir -p "$NS_STG" && cp "$NS_USB/bin/ndg_nsound" "$NS_STG/ndg_nsound" && chmod 0755 "$NS_STG/ndg_nsound" || { ns_st "error: cannot stage the binary in /tmp"; return 3; }
   case "$(ns_setv NSOUND_DEV)" in 1) NS_DEV=media_mixer;; *) NS_DEV=main_mixer;; esac
-  NS_BUF=$(ns_setv NSOUND_BUF); case "$NS_BUF" in ''|*[!0-9]*) NS_BUF=80;; esac; [ "$NS_BUF" -ge 20 ] && [ "$NS_BUF" -le 200 ] || NS_BUF=80 # 80 ms (40 stuttered) # audio buffer ms (latency vs dropouts)
-  ns_lg "== N Sound start: mode=$NS_MODE secs=${NS_SECS:-default} dev=$NS_DEV buf=${NS_BUF}ms profile=$(ns_setv NSOUND_PROFILE) vol=$(ns_setv NSOUND_VOL) pops=$(ns_setv NSOUND_POPS) sha=$(sha256sum "$NS_STG/ndg_nsound" 2>/dev/null | cut -c1-16)"
+  # audio buffer ms (latency vs dropouts): default 120, clamped to 80..200 (40 underran on-car = crackle); aplay period = 1/4
+  NS_BUF=$(ns_setv NSOUND_BUF); case "$NS_BUF" in ''|*[!0-9]*) NS_BUF=120;; esac; [ "$NS_BUF" -lt 80 ] && NS_BUF=80; [ "$NS_BUF" -gt 200 ] && NS_BUF=200
+  # synth pipe cushion ms in front of aplay (beckershoff d02d4d2): 20 = the old 4 KB pipe; raise it if it still stutters
+  NS_PIPE=$(ns_setv NSOUND_PIPE_MS); case "$NS_PIPE" in ''|*[!0-9]*) NS_PIPE=20;; esac; [ "$NS_PIPE" -lt 20 ] && NS_PIPE=20; [ "$NS_PIPE" -gt 1000 ] && NS_PIPE=1000
+  # normal priority by default: a raised priority made the head-unit UI feel laggy while N Sound runs (user report).
+  # NSOUND_PRIO=1 opts in to nice -5 (only if this busybox has nice; never real-time scheduling)
+  NS_NICE=""; [ "$(ns_setv NSOUND_PRIO)" = 1 ] && command -v nice >/dev/null 2>&1 && nice -n -5 true 2>/dev/null && NS_NICE="nice -n -5"
+  : > "$NS_RL"; echo 0 > "$NS_RLOFF"; echo "$NS_L" > "$NS_RLDST"
+  ns_lg "== N Sound start: mode=$NS_MODE secs=${NS_SECS:-default} dev=$NS_DEV buf=${NS_BUF}ms period=$((NS_BUF/4))ms pipe=${NS_PIPE}ms prio=${NS_NICE:-normal} live log $NS_RL profile=$(ns_setv NSOUND_PROFILE) vol=$(ns_setv NSOUND_VOL) pops=$(ns_setv NSOUND_POPS) sha=$(sha256sum "$NS_STG/ndg_nsound" 2>/dev/null | cut -c1-16)"
   # at plug (NS_WAIT=secs): the audio stack may not be up yet -> wait for the media manager + the sound card
   if [ -n "${NS_WAIT:-}" ]; then i=0; while [ $i -lt "$NS_WAIT" ] && { [ -z "$(pidof mediamanager 2>/dev/null)" ] || [ ! -e /proc/asound/card0 ]; }; do sleep 2; i=$((i+2)); done
     ns_lg "audio stack wait: ${i}s (mediamanager=$(pidof mediamanager 2>/dev/null | cut -d' ' -f1))"; fi
-  # overlay channel if chosen; Sounds of Nature is made silent in every mode (on-car: the overlay was only heard once a
-  # source played, so with nothing on, Media > Sounds of Nature still opens the output for the engine)
+  # overlay channel if chosen; silent Sounds of Nature only with NSOUND_SILENCE=1 (off by default)
   ns_mix_on; ns_son_on
   ns_st "starting: $NS_MODE"
   (
+    ( while [ -f "$NS_RLDST" ] && [ ! -f "$NS_STOPF" ]; do sleep 10; ns_flush; done ) </dev/null >/dev/null 2>&1 &   # RAM log -> stick
+    NS_CP=$!; echo "$NS_CP" > /tmp/.ndg_nsound_cp.pid
     n=0; max=1; [ "$NS_MODE" = run ] && max=30           # run: aplay can fail while the audio stack starts -> retry ~90 s
     while [ $n -lt $max ] && [ ! -f "$NS_STOPF" ]; do
       ns_st "on: $NS_MODE (dev $NS_DEV)"
-      "$NS_STG/ndg_nsound" "$NS_MODE" $NS_SECS 2>>"$NS_L" | aplay -q -D "$NS_DEV" -t raw -f S16_LE -r 48000 -c 2 -B $((NS_BUF*1000)) -F 10000 >>"$NS_L" 2>&1
+      # start-up timing (silent for 13-55 s after Start on some plugs): uptime at pipeline start, then the running playback
+      # substreams' state + hw/appl pointers at +1, +3, +8 and +20 s (a stalled device shows a frozen hw_ptr). Read-only /proc.
+      ns_lg "timing: pipeline start at uptime $(cut -d' ' -f1 /proc/uptime) (try $((n+1)))"
+      ( for w in 1 2 5 12; do sleep $w
+          for st in /proc/asound/card*/pcm*p/sub*/status; do [ -f "$st" ] || continue
+            _s=$( { tr '\n' ' ' < "$st"; } 2>/dev/null | sed 's/  */ /g'); case "$_s" in *closed*|'') continue;; esac
+            ns_lg "timing: $(cut -d' ' -f1 /proc/uptime) ${st#/proc/asound/}: $_s"; done
+        done ) </dev/null >/dev/null 2>&1 &
+      NS_PIPE_MS=$NS_PIPE $NS_NICE "$NS_STG/ndg_nsound" "$NS_MODE" $NS_SECS 2>>"$NS_RL" | $NS_NICE aplay -q -D "$NS_DEV" -t raw -f S16_LE -r 48000 -c 2 -B $((NS_BUF*1000)) -F $((NS_BUF*250)) >>"$NS_RL" 2>&1
       rc=$?; ns_lg "pipeline ended (aplay rc=$rc, try $((n+1))/$max)"
       [ "$NS_MODE" = run ] || { [ $rc != 0 ] && [ ! -f "$NS_STOPF" ] && NS_AERR=$rc; break; }
       [ -f "$NS_STOPF" ] && break
@@ -109,6 +138,7 @@ ns_start(){
     elif [ -f "$NS_STOPF" ] || [ "$NS_MODE" != run ]; then ns_st "off: $NS_MODE finished $(date +%H:%M:%S 2>/dev/null)"
     else ns_st "error: audio device would not open ($NS_DEV); see nsound log"; fi
     [ -f "$NS_STOPF" ] || { ns_son_off; ns_mix_off; }   # demo / tone finished (a Stop / a new start handles its own)
+    kill "$NS_CP" 2>/dev/null; ns_flush
     rm -f "$NS_PIDF"
   ) </dev/null >/dev/null 2>&1 &
   echo $! > "$NS_PIDF"

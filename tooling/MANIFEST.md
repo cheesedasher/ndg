@@ -62,7 +62,7 @@ Everything here is **RAM-only / reboot-reversible** on the car (no writes to /ap
 1. Plug in → payload runs: WiFi+SSH up (shell fix), recon, then MENU bootstrap (Settings›General → "NDG Payloads").
 2. SSH: `ssh -i id_ed25519_ndg root@<car-ip>` (ESP) or `…0.251` (home AP).
 3. Run a module: tap it in the hub, or over SSH `setsid sh .../modules/<module>/<action>.sh &`.
-4. `75-aa` (parked+phone, BT-paired) seizes wlan0 → drops SSH; read `RESULT_*/log.txt` on USB.
+4. `75-aa` (parked+phone, BT-paired) seizes wlan0 → drops SSH; read `logs/<ts>/<module>-<hhmmss>/log.txt` on USB.
 5. Once AA connected (wired USB easiest): `ev-model/arm.sh` → EV range/charge in Maps.
 
 Deploy with `deploy-to-stick.sh` (`BUILD=full|release`, `--to DIR` dry run); both zips: `builds/build.sh` (-> `builds/out/`).

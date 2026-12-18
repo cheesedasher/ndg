@@ -16,5 +16,5 @@ for p in /proc/[0-9]*; do case "$(tr '\0' ' ' <"$p/cmdline" 2>/dev/null)" in *CA
 sleep 1; rm -rf /tmp/.ndg_cantx_bin /run/.ndg_cantx_bin /tmp/.ndg_cantx.* 2>/dev/null
 # : the stick is no longer a kill switch, so this is the manual one: N Sound and wireless Android Auto too
 [ -f "$NDG_MODS/n-sound/stop.sh" ] && sh "$NDG_MODS/n-sound/stop.sh" >>"$L" 2>&1 && echo "N Sound stopped" >>"$L"
-[ -f "$NDG_MODS/android-auto/wireless-stop.sh" ] && [ -f /tmp/.ndg_aa76.pid ] && sh "$NDG_MODS/android-auto/wireless-stop.sh" >>"$L" 2>&1 && echo "wireless Android Auto stopped" >>"$L"
+[ -f "$NDG_MODS/android-auto/wireless-stop.sh" ] && [ -f "$NDG_MODS/android-auto/_aa_state.sh" ] && ( . "$NDG_MODS/android-auto/_aa_state.sh"; aa_owner_pid >/dev/null ) && sh "$NDG_MODS/android-auto/wireless-stop.sh" >>"$L" 2>&1 && echo "wireless Android Auto stopped" >>"$L"
 sync; finish 0

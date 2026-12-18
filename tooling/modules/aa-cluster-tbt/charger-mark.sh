@@ -11,8 +11,8 @@ N=$(sed -n 's/.*"dest_name":"\([^"]*\)".*/\1/p' "$REC" 2>/dev/null | head -n 1 |
 if [ -z "$N" ]; then echo "### no destination name in the phone's record (guidance off?) - nothing added" >>"$L"; exit 3; fi
 for f in "$RAM" "$STK"; do
   [ -f "$f" ] || : > "$f" 2>/dev/null
-  if grep -qixF "$N" "$f" 2>/dev/null; then echo "already listed in $f: $N" >>"$L"
-  else echo "$N" >> "$f" 2>/dev/null && echo "added to $f: $N" >>"$L" || echo "could not write $f" >>"$L"; fi
+  if grep -qixF "$N" "$f" 2>/dev/null; then echo "already listed in $f: $(ndg_hash "$N" place)" >>"$L"
+  else echo "$N" >> "$f" 2>/dev/null && echo "added to $f: $(ndg_hash "$N" place)" >>"$L" || echo "could not write $f" >>"$L"; fi
 done
 chmod 666 "$RAM" 2>/dev/null; sync
-echo "### charger marked: $N" >>"$L"
+echo "### charger marked: $(ndg_hash "$N" place)" >>"$L"   # PRIVACY: the name itself only in the charger list, not the log

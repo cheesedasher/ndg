@@ -6,13 +6,14 @@
  *   - target must exist, not be traced already (TracerPid == 0), and must NOT already map <lib.so>
  *   - target libc is located from /proc/<pid>/maps and __libc_dlopen_mode is resolved from THAT file's
  *     .dynsym (no hard-coded offsets, no assumption that our libc == theirs)
- * Mechanism: PTRACE_ATTACH the main thread, save regs + the stack bytes we touch, call
+ * Mechanism: PTRACE_ATTACH the main thread (or, if it is busy, another thread parked in a wait syscall), save regs + the stack bytes we touch, call
  * __libc_dlopen_mode(path, RTLD_NOW|__RTLD_DLOPEN) with a 0 return address (we catch the SIGSEGV at rip=0),
  * then restore regs (incl. orig_rax so an interrupted syscall restarts correctly) + stack and detach.
  * Exit 0 = handle != 0 (library loaded; its constructor ran). Prints the handle.
  */
 #define _GNU_SOURCE
 #include <elf.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -82,6 +83,12 @@ static int tracer_pid(pid_t pid) {
     fclose(f); return t;
 }
 
+static long stack_room(pid_t pid, uint64_t sp) {   /* bytes from the start of sp's mapping up to sp */
+    char p[64]; snprintf(p, sizeof p, "/proc/%d/maps", pid); FILE *f = fopen(p, "r"); if (!f) return 0;
+    char ln[512]; long room = 0; unsigned long a, b;
+    while (fgets(ln, sizeof ln, f)) if (sscanf(ln, "%lx-%lx", &a, &b) == 2 && sp >= a && sp < b) { room = (long)(sp - a); break; }
+    fclose(f); return room;
+}
 static int peek_buf(pid_t pid, uint64_t addr, void *buf, size_t len) {
     struct iovec l = { buf, len }, r = { (void *)addr, len };
     return process_vm_readv(pid, &l, 1, &r, 1, 0) == (ssize_t)len ? 0 : -1;
@@ -125,26 +132,44 @@ int main(int argc, char **argv) {
     uint64_t fn = lb + off;
     printf("target pid=%d libc=%s base=%#lx %s=%#lx\n", pid, libcpath, (unsigned long)lb, which, (unsigned long)fn);
 
-    /* Only inject while the main thread is parked in an event-loop wait syscall: if we hijack it mid-malloc
-       (heap lock held) or mid-anything-else, dlopen() could deadlock or corrupt it. Retry up to ~10 s. */
-    int st; struct user_regs_struct saved, r; int tries = 0;
+    /* Only inject into a thread parked in an event-loop wait syscall: if we hijack it mid-malloc (heap lock held)
+       or mid-anything-else, dlopen() could deadlock or corrupt it. The main thread is tried first; if it is busy (e.g.
+       vbtd-51's main thread sat in futex for 10 s on an EV6), any other thread of the process parked in the same wait
+       syscalls with >= 256 KiB of stack below rsp will do (our libraries' constructors only patch memory and start
+       their own threads). A thread waiting in futex is never used: the glibc heap lock itself is a futex, so that
+       thread may be the one waiting for it. Retry up to ~10 s. */
+    int st; struct user_regs_struct saved, r; int tries = 0; pid_t tid = 0; long sc = -1;
     for (;;) {
-        if (ptrace(PTRACE_ATTACH, pid, NULL, NULL) < 0) DIE("PTRACE_ATTACH: %s", strerror(errno));
-        for (;;) {   /* wait for the attach-stop; re-deliver anything else unchanged */
-            if (waitpid(pid, &st, __WALL) < 0) DIE("waitpid: %s", strerror(errno));
-            if (WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP) break;
-            if (WIFEXITED(st) || WIFSIGNALED(st)) DIE("target died during attach");
-            ptrace(PTRACE_CONT, pid, NULL, (void *)(long)WSTOPSIG(st));
+        pid_t cand[64]; int nc = 0; cand[nc++] = pid;
+        { char tp[64]; snprintf(tp, sizeof tp, "/proc/%d/task", pid); DIR *d = opendir(tp); struct dirent *e;
+          while (d && (e = readdir(d)) && nc < 64) { pid_t t = atoi(e->d_name); if (t > 0 && t != pid) cand[nc++] = t; }
+          if (d) closedir(d); }
+        for (int i = 0; i < nc && !tid; i++) {
+            pid_t t = cand[i];
+            if (ptrace(PTRACE_ATTACH, t, NULL, NULL) < 0) { if (t == pid) DIE("PTRACE_ATTACH: %s", strerror(errno)); continue; }
+            int gone = 0;
+            for (;;) {   /* wait for the attach-stop; re-deliver anything else unchanged */
+                if (waitpid(t, &st, __WALL) < 0) { if (t == pid) DIE("waitpid: %s", strerror(errno)); gone = 1; break; }
+                if (WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP) break;
+                if (WIFEXITED(st) || WIFSIGNALED(st)) { if (t == pid) DIE("target died during attach"); gone = 1; break; }
+                ptrace(PTRACE_CONT, t, NULL, (void *)(long)WSTOPSIG(st));
+            }
+            if (gone) continue;
+            if (ptrace(PTRACE_GETREGS, t, NULL, &saved) < 0) { ptrace(PTRACE_DETACH, t, NULL, NULL); continue; }
+            long s = (long)saved.orig_rax; if (t == pid) sc = s;
+            int safe = s == 7 /*poll*/ || s == 271 /*ppoll*/ || s == 232 /*epoll_wait*/ || s == 281 /*epoll_pwait*/ ||
+                       s == 23 /*select*/ || s == 270 /*pselect6*/ || s == 35 /*nanosleep*/ || s == 230 /*clock_nanosleep*/;
+            if (safe && t != pid && stack_room(pid, saved.rsp) < 256 * 1024) safe = 0;
+            if (safe) { tid = t; break; }
+            ptrace(PTRACE_DETACH, t, NULL, NULL);
         }
-        if (ptrace(PTRACE_GETREGS, pid, NULL, &saved) < 0) { ptrace(PTRACE_DETACH, pid, NULL, NULL); DIE("GETREGS"); }
-        long sc = (long)saved.orig_rax;
-        int safe = sc == 7 /*poll*/ || sc == 271 /*ppoll*/ || sc == 232 /*epoll_wait*/ || sc == 281 /*epoll_pwait*/ ||
-                   sc == 23 /*select*/ || sc == 270 /*pselect6*/ || sc == 35 /*nanosleep*/ || sc == 230 /*clock_nanosleep*/;
-        if (safe) { printf("main thread parked in syscall %ld -> safe to inject (attempt %d)\n", sc, tries + 1); break; }
-        ptrace(PTRACE_DETACH, pid, NULL, NULL);
-        if (++tries >= 100) DIE("refuse: main thread never parked in a wait syscall (last orig_rax=%ld)", sc);
+        if (tid) break;
+        if (++tries >= 100) DIE("refuse: no thread parked in a wait syscall (main thread's last orig_rax=%ld)", sc);
         usleep(100000);
     }
+    if (tid == pid) printf("main thread parked in syscall %lld -> safe to inject (attempt %d)\n", saved.orig_rax, tries + 1);
+    else printf("main thread busy (syscall %ld); thread %d parked in syscall %lld -> safe to inject (attempt %d)\n", sc, tid, saved.orig_rax, tries + 1);
+    pid = tid;   /* from here every ptrace call goes to the chosen thread (memory is shared by all of them) */
 
     /* scratch: 4 KiB well below the current stack pointer (beyond the 128-byte red zone) */
     uint64_t scratch = (saved.rsp - 0x2000) & ~0xFULL;

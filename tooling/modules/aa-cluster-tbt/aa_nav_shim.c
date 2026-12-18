@@ -41,9 +41,12 @@
  * DISCOVERY: every 0x8006/0x8007 (and any other 0x8008..0x80FF message on the nav channel) is logged as a decoded field tree
  *   ("DUMP #n"), deduplicated per type (0x8007 at most every 15 s), at most AA_NAV_DUMP (4000) lines. The log alternates
  *   between <log> and <log>.1 (both pre-created by 86) at 4 MiB; it is never truncated in place.
- * CONTROL (RAM): FIFO /tmp/aa_nav.cmd  status | arm | disarm | reload | dump | aap16 on | aap16 off
+ * CONTROL (RAM): FIFO /tmp/aa_nav.cmd  status | arm | disarm | reload | dump | aap16 on | aap16 off | rich on | rich off
  *   CONFIG /tmp/aa_nav.conf (KEY=VALUE):  AA_NAV_AUTOARM(1)  AA_NAV_START(1)  AA_NAV_RAWLOG(200 = hex-log the first N raw
  *          nav messages, 0 = off)  AA_NAV_CREATE(1: let initOptionalServices create the endpoint)  AA_NAV_AAP16(1)  AA_NAV_DUMP(4000)
+ *          AA_NAV_RICH(0; 1 = ask for AAP 1.7 instead of 1.6, the "more steps / new fields" experiment)
+ * DISCOVERY+: "NEW FIELD(S)" when a nav message carries a field the public proto does not have (its path goes into the
+ *   record's "unk"), "MULTI-STEP" when the phone first sends more than one step (steps 2/3: mv2/road2/lanes2.. in the record).
  *   LOG /tmp/aa_nav.log (fallback /run/ndg_aanav/aa_nav.log)   RECORD /tmp/.ndg_aa_nav.json (in place, fixed-size write)
  * The .so is never dlclose()d.
  */
@@ -151,7 +154,7 @@ static long mono_ms(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
 static long wall_ms(void){ struct timespec t; clock_gettime(CLOCK_REALTIME,&t); return t.tv_sec*1000L+t.tv_nsec/1000000; }
 
 /* ---------------------------------------------------------------- config */
-static int g_autoarm=1, g_send_start=1, g_rawlog=200, g_create=1, g_aap16=1, g_dump_max=4000;
+static int g_autoarm=1, g_send_start=1, g_rawlog=200, g_create=1, g_aap16=1, g_dump_max=4000, g_rich;
 static const char *P_JSON = "/tmp/.ndg_aa_nav.json";
 static void set_kv(const char *k, const char *v){
   if (!strcmp(k,"AA_NAV_AUTOARM")) g_autoarm=atoi(v);
@@ -159,14 +162,15 @@ static void set_kv(const char *k, const char *v){
   else if (!strcmp(k,"AA_NAV_RAWLOG")){ int x=atoi(v); g_rawlog = x<0?0 : x>5000?5000 : x; }
   else if (!strcmp(k,"AA_NAV_CREATE")) g_create=atoi(v);
   else if (!strcmp(k,"AA_NAV_AAP16")) g_aap16=atoi(v)!=0;
+  else if (!strcmp(k,"AA_NAV_RICH")) g_rich=atoi(v)==1;
   else if (!strcmp(k,"AA_NAV_DUMP")){ int x=atoi(v); g_dump_max = x<0?0 : x>20000?20000 : x; } }
 static void load_config(void){
-  static const char *keys[]={"AA_NAV_AUTOARM","AA_NAV_START","AA_NAV_RAWLOG","AA_NAV_CREATE","AA_NAV_AAP16","AA_NAV_DUMP"};
+  static const char *keys[]={"AA_NAV_AUTOARM","AA_NAV_START","AA_NAV_RAWLOG","AA_NAV_CREATE","AA_NAV_AAP16","AA_NAV_DUMP","AA_NAV_RICH"};
   for (unsigned i=0;i<sizeof keys/sizeof keys[0];i++){ const char *e=getenv(keys[i]); if (e) set_kv(keys[i],e); }
   if (getenv("AA_NAV_JSON")) P_JSON=getenv("AA_NAV_JSON");      /* host tests only (a path, nothing else) */
   FILE *f=fopen("/tmp/aa_nav.conf","r");
   if (f){ char line[256]; while (fgets(line,sizeof line,f)){ line[strcspn(line,"\r\n")]=0; char *eq=strchr(line,'='); if (!eq||line[0]=='#') continue; *eq=0; set_kv(line,eq+1); } fclose(f); }
-  lg("config: autoarm=%d send_start(0x8001)=%d rawlog=%d create_endpoint=%d aap16=%d dump=%d record=%s",g_autoarm,g_send_start,g_rawlog,g_create,g_aap16,g_dump_max,P_JSON); }
+  lg("config: autoarm=%d send_start(0x8001)=%d rawlog=%d create_endpoint=%d aap16=%d rich(1.7)=%d dump=%d record=%s",g_autoarm,g_send_start,g_rawlog,g_create,g_aap16,g_rich,g_dump_max,P_JSON); }
 
 /* ---------------------------------------------------------------- resolution + validation */
 typedef int (*route_t)(void *self, unsigned char ch, unsigned short type, const void *sp);
@@ -277,8 +281,16 @@ static int hk_route(void *self, unsigned char ch, unsigned short type, const voi
            len=end-2-off; body=data+off+2; }
   pthread_mutex_lock(&g_mx);
   if (g_ep!=self){ g_ep=self; }
+  size_t unk_was=strlen(g_nav.unk); int steps_was=g_nav.nsteps;
   int r = (body && len>=0 && len<=65536) ? nav_feed(&g_nav,type,body,(size_t)len) : -1;
   if (r==-1 && !(body && len>=0)) g_nav.bad++;
+  if (r==0){                                             /* discovery: what the phone sends beyond the public proto */
+    if (strlen(g_nav.unk)!=unk_was)
+      lg("NEW FIELD(S) not in the public proto, 0x%04x: unk='%s' (see the DUMP line for values; AA %d.%d, req 1.%u)",type,g_nav.unk,
+         g_aap_maj,g_aap_min,*(volatile unsigned char*)(B+R_VERMINOR+3));
+    if (type==0x8006 && g_nav.nsteps>1 && steps_was<2)
+      lg("MULTI-STEP: the phone sent %d steps (step 2 type %d lanes '%s', step 3 type %d) - AA %d.%d, req 1.%u",g_nav.nsteps,g_nav.mvn[0],
+         g_nav.lanesn[0],g_nav.mvn[1],g_aap_maj,g_aap_min,*(volatile unsigned char*)(B+R_VERMINOR+3)); }
   g_last_msg=mono_ms();
   if (g_raw_logged < (unsigned long)g_rawlog && body && len>=0 && !g_log_full){
     char hx[3*256+8]; int k=0; for (long i=0;i<len && i<256;i++) k+=snprintf(hx+k,sizeof hx-k,"%02x ",body[i]);
@@ -328,20 +340,35 @@ static unsigned long hk_hvr(void *ctrl, void *data, unsigned long len){
        mi>=6?"AAP 1.6+: the phone may send the rich 0x8006/0x8007 navigation messages":"AAP 1.5: only the old 0x8004/0x8005 (no destination)"); }
   else lg("AA VERSION: response len=%lu (not decoded)",len);
   return o_hvr(ctrl,data,len); }
-/* AAP 1.6: one byte in Controller::sendVersionRequest (exact-bytes guard, restorable, same as the wireless helper's 'ver16') */
-static int g_aap_patched;
+/* AAP 1.6: one byte in Controller::sendVersionRequest (exact-bytes guard, restorable, same as the wireless helper's 'ver16').
+   AA_NAV_RICH=1 asks for 1.7 instead (experiment: more than one step / new fields?). 'off' puts back the value we found
+   (1.5, or the helper's 1.6), and only if nobody changed the byte since we wrote it. */
+static int g_aap_patched; static unsigned char g_aap_found, g_aap_set;
+static int ver_write(uintptr_t ctx, unsigned char v){
+  long pg=sysconf(_SC_PAGESIZE); uintptr_t a=ctx+3, page=a&~(uintptr_t)(pg-1); int prot=page_prot(a);
+  if (prot<0 || mprotect((void*)page,(size_t)pg,PROT_READ|PROT_WRITE|PROT_EXEC)){ lg("AAP16: mprotect failed: %s",strerror(errno)); return -1; }
+  *(volatile unsigned char*)a=v; mprotect((void*)page,(size_t)pg,prot);
+  return 0; }
 static void aap16_apply(int on){
   if (!g_valid) return;
   volatile unsigned char *c=(volatile unsigned char*)(B+R_VERMINOR);
-  if (!(c[0]==0xc6 && c[1]==0x40 && c[2]==0x05 && (c[3]==0x05 || c[3]==0x06))){ lg("AAP16: REFUSED, context bytes %02x %02x %02x %02x (want c6 40 05 05|06)",c[0],c[1],c[2],c[3]); return; }
-  unsigned char want = on ? 6 : 5;
-  if (!on && !g_aap_patched){ if (c[3]==6) lg("AAP16: off, but 1.6 was set by someone else (wireless helper 'ver16') - left alone"); return; }
-  if (c[3]==want){ lg("AAP16: version request already 1.%u%s",want,on&&!g_aap_patched?" (set by the wireless helper; left to it)":""); return; }
-  long pg=sysconf(_SC_PAGESIZE); uintptr_t a=(uintptr_t)(c+3), page=a&~(uintptr_t)(pg-1); int prot=page_prot(a);
-  if (prot<0 || mprotect((void*)page,(size_t)pg,PROT_READ|PROT_WRITE|PROT_EXEC)){ lg("AAP16: mprotect failed: %s",strerror(errno)); return; }
-  c[3]=want; mprotect((void*)page,(size_t)pg,prot);
-  g_aap_patched = on;
-  lg("AAP16: AA version request now 1.%u (%s) - applies at the NEXT phone connection",want,on?"rich navigation messages":"factory 1.5 restored"); }
+  if (!(c[0]==0xc6 && c[1]==0x40 && c[2]==0x05 && c[3]>=0x05 && c[3]<=0x07)){ lg("AAP16: REFUSED, context bytes %02x %02x %02x %02x (want c6 40 05 05|06|07)",c[0],c[1],c[2],c[3]); return; }
+  if (!on){
+    if (!g_aap_patched){ if (c[3]!=5) lg("AAP16: off, but 1.%u was set by someone else (wireless helper 'ver16') - left alone",c[3]); return; }
+    g_aap_patched=0;
+    if (c[3]!=g_aap_set){ lg("AAP16: off, but the request was changed to 1.%u by someone else since - left alone",c[3]); return; }
+    if (ver_write(B+R_VERMINOR,g_aap_found)) return;
+    lg("AAP16: AA version request now 1.%u (%s) - applies at the NEXT phone connection",g_aap_found,
+       g_aap_found==5?"factory 1.5 restored":"restored as found: set by the wireless helper");
+    return; }
+  unsigned char want = g_rich ? 7 : 6, cur=c[3], found;
+  if (cur==want){ if (g_aap_patched) g_aap_set=cur; lg("AAP16: version request already 1.%u%s",cur,g_aap_patched?"":" (set by the wireless helper; left to it)"); return; }
+  found=g_aap_found;
+  if (!g_aap_patched){ if (c[3]>want){ lg("AAP16: version request is 1.%u (set by someone else) - left alone",c[3]); return; } found=c[3]; }
+  if (ver_write(B+R_VERMINOR,want)) return;
+  g_aap_found=found; g_aap_set=want; g_aap_patched=1;
+  lg("AAP16: AA version request now 1.%u (%s) - applies at the NEXT phone connection",want,
+     want==7?"AA_NAV_RICH experiment: 1.7, the value the phone answers anyway; looking for more steps / new fields":"rich navigation messages"); }
 static unsigned long hk_ios(void *main, unsigned char *ch){
   if (g_armed && g_create && !is_main(main)) lg("initOptionalServices: object %p is not a CAndroidAutoMain (vptr %#lx) -> untouched",main,main?(unsigned long)*(uintptr_t*)main:0UL);
   if (!g_armed || !g_create || !is_main(main)) return o_ios(main,ch);
@@ -426,10 +453,12 @@ static void handle_cmd(char *c){
   else if (!strcmp(c,"arm")){ if (!g_valid) g_valid=resolve_and_validate()==0; arm(); status(); }
   else if (!strcmp(c,"disarm")){ disarm("cmd"); status(); }
   else if (!strcmp(c,"reload")){ load_config(); if (g_armed) aap16_apply(g_aap16); }
+  else if (!strcmp(c,"rich on")){ g_rich=1; if (g_armed && g_aap16) aap16_apply(1); else lg("rich: stored (applies with aap16 on + armed)"); }
+  else if (!strcmp(c,"rich off")){ g_rich=0; if (g_armed && g_aap16) aap16_apply(1); }
   else if (!strcmp(c,"aap16 on")){ g_aap16=1; aap16_apply(1); }
   else if (!strcmp(c,"aap16 off")){ g_aap16=0; aap16_apply(0); }
   else if (!strcmp(c,"dump")){ pthread_mutex_lock(&g_mx); write_record_locked(); pthread_mutex_unlock(&g_mx); status(); }
-  else lg("cmd: unknown (status|arm|disarm|reload|dump|aap16 on|aap16 off)"); }
+  else lg("cmd: unknown (status|arm|disarm|reload|dump|aap16 on|aap16 off|rich on|rich off)"); }
 static void tick(void){
   pthread_mutex_lock(&g_mx);
   void *ep=g_ep;

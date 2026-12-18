@@ -13,8 +13,9 @@ NdgCard {
     property var untested: listOf("try")
     property var locked: listOf("no")
     property var theory: listOf("theory")
+    property var unfinished: (cc.hub && cc.hub.bj && cc.hub.bj.untmods) ? cc.hub.bj.untmods : []   // MODULES.conf `untested = 1`: hidden while off
     width: pg ? pg.cw : 1000; height: cc.theory.length ? 230 : 170; title: "Untested features"; note: cc.sup ? ("this car: " + cc.sup.name) : "car not identified yet"
-    help: "NDG is tested on the Hyundai Inster. On other Gen5W cars some features have never been tried: they are shown with an \"untested\" tag and open behind a warning. Switch this on to let them run. Everything stays RAM-only. On a car with the same 2D CAN layout as the Inster, this also lets the Inster's CAN messages (cluster guidance, preconditioning) be sent: untested, every frame logged to the stick. Cars with a 3D CAN layout (Ioniq 5/6, EV6) never send them. We have no EV model or charge curve for other cars: Maps and the Battery page use the Inster's."
+    help: "NDG is tested on the Hyundai Inster. On other Gen5W cars some features have never been tried: they are shown with an \"untested\" tag and open behind a warning. Switch this on to let them run. It also shows the pages of features that are untested on every car (for example Profile), which are hidden while it is off. Everything stays RAM-only. On a car with the same 2D CAN layout as the Inster, this also lets the Inster's CAN messages (cluster guidance, preconditioning) be sent: untested, every frame logged to the stick. Cars with a 3D CAN layout (Ioniq 5/6, EV6) never send them. We have no EV model or charge curve for other cars: Maps and the Battery page use the Inster's."
     Text { x: 0; y: 0; width: parent.width - 100; elide: Text.ElideRight; color: "#E6E8EA"; font.family: "HKMC_FONT_R"; font.pixelSize: 21; text: "Allow untested features on this car" }
     NdgToggle { x: parent.width - 86; y: -8; on: cc.pg ? cc.pg.setting("TRY_UNTESTED", 0) === 1 : false
                 onToggled: if (cc.pg) cc.pg.pick("TRY_UNTESTED", on ? 0 : 1) }
@@ -22,9 +23,10 @@ NdgCard {
            text: !cc.sup ? "No support information yet (it is written at plug)."
                  : (cc.untested.length ? "Untested here: " + cc.untested.join(", ") + "." : "Nothing is untested on this car.")
                    + (cc.theory.length ? "  Theory only: " + cc.theory.join(", ") + "." : "")
-                   + (cc.locked.length ? "  Locked: " + cc.locked.join(", ") + "." : "") }
+                   + (cc.locked.length ? "  Locked: " + cc.locked.join(", ") + "." : "")
+                   + (cc.unfinished.length ? "  Also shows pages that are untested on every car: " + cc.unfinished.join(", ") + "." : "") }
     Text { visible: cc.theory.length > 0; x: 0; y: 112; width: parent.width - 100; elide: Text.ElideRight; color: "#E6E8EA"; font.family: "HKMC_FONT_R"; font.pixelSize: 21
-           text: "Also allow theoretical 3D-CAN messages (never tried)" }
+           text: "Also allow 3D-CAN messages (owner-tested: IONIQ 6, EV6)" }
     NdgToggle { visible: cc.theory.length > 0; x: parent.width - 86; y: 104; on: cc.pg ? cc.pg.setting("TRY_3D_CAN", 0) === 1 : false
                 onToggled: if (cc.pg) cc.pg.pick("TRY_3D_CAN", on ? 0 : 1) }
 }

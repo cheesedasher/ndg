@@ -16,13 +16,13 @@ case "$D" in
     cd "$D" && NDG_LAUNCHER=scourge $SS sh ./payload.sh </dev/null >/dev/null 2>&1 &
     echo "NDG: started from $D (detached)"; exit 0;;
 esac
-V=$(sed -n 's/^NDG_VER=//p' "$D/ndg-build.conf" | head -n 1)
+V=$(sed -n 's/^NDG_VER=//p; s/^NDG_BUILT=//p' "$D/ndg-build.conf" | tr '\n' ' ')   # release + assembly time = this stick
 (
   i=0
   while [ $i -lt 180 ]; do
     for d in /media/usb/*/* /media/usb/* /run/media/*/* /run/media/*; do
       [ -f "$d/payload.sh" ] || continue
-      [ "$(sed -n 's/^NDG_VER=//p' "$d/ndg-build.conf" 2>/dev/null | head -n 1)" = "$V" ] || continue
+      [ "$(sed -n 's/^NDG_VER=//p; s/^NDG_BUILT=//p' "$d/ndg-build.conf" 2>/dev/null | tr '\n' ' ')" = "$V" ] || continue
       cd "$d" && NDG_LAUNCHER=scourge exec sh ./payload.sh
     done
     sleep 2; i=$((i + 1))

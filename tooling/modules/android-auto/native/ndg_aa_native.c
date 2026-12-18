@@ -34,6 +34,9 @@
  *   aastate | notice skip|factory | autoopen on [s]|off | fg
  *                                  AA start-up behaviour (first-use notice, bring AA to the front) - see the block
  *                                  above cmd_start for the RE and exact semantics
+ *   navfocus [status] | navfocus 0..3 | navfocus owner N
+ *                                  navigation priority when the car's navigation and AA both guide (AA_NAV_FOCUS);
+ *                                  see the block above cmd_navfocus
  * Nothing here transmits on CAN or touches MICOM.
  */
 #define _GNU_SOURCE
@@ -717,6 +720,207 @@ static void watch_start(void) {
     pthread_t t; pthread_create(&t, NULL, watch_thread, NULL); pthread_detach(t);
 }
 
+/* ---------- navigation priority ("there can be only one" navigation): navfocus ----------
+ * When the car's own navigation and Android Auto both guide, the factory lets the last one started win: AppProjection
+ * tells the phone NATIVE (car navigation owns guidance; Maps stops) whenever the route-guidance owner changes to
+ * anything but Android Auto. RE (AppProjection 260128, VMAs = Ghidra - 0x100000):
+ *   0x75D90 CAAPCtrlBase::onNaviRouteGuideApplication(int owner) (Q_FUNC_INFO string @0x1B0480): owner = who owns route
+ *           guidance (ApplicationManager: 30 the car's navigation, 111 Android Auto, 0 nobody). @0x75E88: with an AA
+ *           interface (+0x70): owner 111 -> sendNaviFocusChange(2 PROJECTED), else -> sendNaviFocusChange(1 NATIVE) and
+ *           +0xF30 (= the phone has navigation focus) = 0.
+ *   0x7C8D0 CAAPCtrlBase::onCBNaviFocusChange(bool) (string @0x1AF780) = the phone asks for (1) / releases (0)
+ *           navigation focus; @0x7CA1D: answers sendNaviFocusChange(focus ? 2 : 1) and stores +0xF30 = focus.
+ *   GOT @0x435958 = CAndroidAutoInterface::sendNaviFocusChange(int) (liblinux-head-unit), validated against dlsym.
+ * Modes (AA_NAV_FOCUS, sent as 'navfocus N'): 0 stock (last one started wins), 1 Android Auto wins (a new car route
+ * does not take focus from a guiding phone), 2 both allowed (1 + the phone may take focus while the car guides; we
+ * answer PROJECTED ourselves, ApplicationManager is not told so the car keeps guiding too), 3 car navigation wins
+ * (while the car guides, the phone's request is answered NATIVE).
+ * Hooks: both functions get a 12-byte detour (movabs rax,hook; jmp rax) over their position-independent prologue
+ * (validated byte for byte); the original runs through an mmap'd trampoline (the validated prologue bytes + jump back).
+ * 'navfocus 0' writes the factory bytes back. Anything not a validated CAAPCtrl goes straight to the original.
+ * State for the hub / scripts: /tmp/.ndg_navfocus.json (written atomically; removed in mode 0).
+ * Commands: navfocus [status] | navfocus 0..3 | navfocus owner N (seed the owner, read by the script from D-Bus). */
+#define RVA_NF_ROUTE      0x75D90UL
+#define RVA_NF_FOCUS      0x7C8D0UL
+#define RVA_NF_SNFC_GOT   0x435958UL
+#define NF_JSON "/tmp/.ndg_navfocus.json"
+#define OWNER_CAR 30
+#define OWNER_AA  111
+/* @0x75D90: push r15; push r14; push r13; push r12; push rbp; mov ebp,esi; push rbx */
+static const uint8_t NF_ROUTE_PRO[] = { 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x55, 0x89, 0xf5, 0x53 };
+/* @0x75E88: mov rdi,[rbx+0x70]; test rdi,rdi; je; cmp ebp,0x6f; je; mov esi,1; call sendNaviFocusChange; mov byte [rbx+0xf30],0 */
+static const uint8_t NF_ROUTE_BODY[] = { 0x48, 0x8b, 0x7b, 0x70, 0x48, 0x85, 0xff, 0x74, 0x16, 0x83, 0xfd, 0x6f, 0x74, 0x3a, 0xbe, 0x01,
+                                         0x00, 0x00, 0x00, 0xe8, 0xc0, 0x14, 0xfa, 0xff, 0xc6, 0x83, 0x30, 0x0f, 0x00, 0x00, 0x00 };
+/* @0x75ED0: mov esi,2; call sendNaviFocusChange; jmp */
+static const uint8_t NF_ROUTE_PROJ[] = { 0xbe, 0x02, 0x00, 0x00, 0x00, 0xe8, 0x86, 0x14, 0xfa, 0xff, 0xeb, 0xcb };
+/* @0x7C8D0: push r15; push r14; mov r14,rdi; push r13; push r12; push rbp; push rbx */
+static const uint8_t NF_FOCUS_PRO[] = { 0x41, 0x57, 0x41, 0x56, 0x49, 0x89, 0xfe, 0x41, 0x55, 0x41, 0x54, 0x55, 0x53 };
+/* @0x7CA1D: cmp bl,[r14+0xf30]; jne; mov rdi,[r14+0x70]; cmp bl,1; sbb esi,esi; add esi,2; call sendNaviFocusChange;
+   mov esi,0x20; mov [r14+0xf30],bl */
+static const uint8_t NF_FOCUS_BODY[] = { 0x41, 0x3a, 0x9e, 0x30, 0x0f, 0x00, 0x00, 0x75, 0x11, 0x49, 0x8b, 0x7e, 0x70, 0x80, 0xfb, 0x01,
+                                         0x19, 0xf6, 0x83, 0xc6, 0x02, 0xe8, 0x29, 0xa9, 0xf9, 0xff, 0xbe, 0x20, 0x00, 0x00, 0x00, 0x41,
+                                         0x88, 0x9e, 0x30, 0x0f, 0x00, 0x00 };
+typedef void (*nf_route_fn)(void *ctrl, int owner);
+typedef void (*nf_focus_fn)(void *ctrl, char focus);
+typedef void (*nf_snfc_fn)(void *iface, int focus);
+static int NF_OK = -9, NF_HOOKED, NF_MODE, OWNER = -1;
+static nf_route_fn NF_ORIG_ROUTE; static nf_focus_fn NF_ORIG_FOCUS; static nf_snfc_fn NF_SNFC;
+static void *NF_CTRL;                 /* the CAAPCtrl the hooks last saw */
+static char NF_LAST[160]; static long NF_SEQ;
+static pthread_mutex_t NF_LK = PTHREAD_MUTEX_INITIALIZER;
+
+static int nf_landmarks(void) {
+    uint8_t b[64];
+    if (sread(BASE_APP + RVA_NF_ROUTE, b, sizeof NF_ROUTE_PRO) || memcmp(b, NF_ROUTE_PRO, sizeof NF_ROUTE_PRO)) return -1;
+    if (sread(BASE_APP + 0x75E88, b, sizeof NF_ROUTE_BODY) || memcmp(b, NF_ROUTE_BODY, sizeof NF_ROUTE_BODY)) return -2;
+    if (sread(BASE_APP + 0x75ED0, b, sizeof NF_ROUTE_PROJ) || memcmp(b, NF_ROUTE_PROJ, sizeof NF_ROUTE_PROJ)) return -3;
+    if (sread(BASE_APP + RVA_NF_FOCUS, b, sizeof NF_FOCUS_PRO) || memcmp(b, NF_FOCUS_PRO, sizeof NF_FOCUS_PRO)) return -4;
+    if (sread(BASE_APP + 0x7CA1D, b, sizeof NF_FOCUS_BODY) || memcmp(b, NF_FOCUS_BODY, sizeof NF_FOCUS_BODY)) return -5;
+    if (sread(BASE_APP + 0x1B0480, b, 52) || memcmp(b, "void CAAPCtrlBase::onNaviRouteGuideApplication(int)", 52)) return -6;
+    if (sread(BASE_APP + 0x1AF780, b, 45) || memcmp(b, "void CAAPCtrlBase::onCBNaviFocusChange(bool)", 45)) return -7;
+    void *lh = dlopen("liblinux-head-unit.so", RTLD_NOW | RTLD_NOLOAD);
+    NF_SNFC = lh ? (nf_snfc_fn)dlsym(lh, "_ZN21CAndroidAutoInterface19sendNaviFocusChangeEi") : NULL;
+    if (!NF_SNFC || (uintptr_t)NF_SNFC != rq(BASE_APP + RVA_NF_SNFC_GOT)) return -8;
+    return 0;
+}
+static const char *nf_mode_name(int m) {
+    return m == 0 ? "stock (last one started wins)" : m == 1 ? "Android Auto wins" : m == 2 ? "both allowed" : m == 3 ? "car navigation wins" : "?";
+}
+static void nf_json(void *c) {
+    pthread_mutex_lock(&NF_LK);
+    int phone = -1;
+    if (c || (c = NF_CTRL) != NULL) { uint8_t v = 0; sread((uintptr_t)c + 0xF30, &v, 1); phone = v; }
+    char tmp[300]; snprintf(tmp, sizeof tmp, "%s.tmp", NF_JSON);
+    FILE *f = fopen(tmp, "w");
+    if (f) {
+        fprintf(f, "{\"mode\":%d,\"owner\":%d,\"native\":%d,\"phone\":%d,\"car_owns_cluster\":%d,\"pid\":%d,\"seq\":%ld,\"last\":\"%s\"}\n",
+                NF_MODE, OWNER, OWNER == OWNER_CAR, phone, OWNER == OWNER_CAR && NF_MODE != 0, getpid(), NF_SEQ, NF_LAST);
+        fclose(f); rename(tmp, NF_JSON);
+    }
+    pthread_mutex_unlock(&NF_LK);
+}
+/* one decision: log it, keep it as "last" (JSON-safe) and refresh the state file */
+static void nf_note(void *c, const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt); vsnprintf(NF_LAST, sizeof NF_LAST, fmt, ap); va_end(ap);
+    for (unsigned char *p = (unsigned char *)NF_LAST; *p; p++) if (*p == '"' || *p == '\\' || *p < 0x20) *p = '\'';
+    NF_SEQ++;
+    lg("navfocus: %s", NF_LAST);
+    nf_json(c);
+}
+static void nf_route_hook(void *c, int owner) {   /* CAAPCtrlBase::onNaviRouteGuideApplication(int) */
+    if (!c || rq((uintptr_t)c) != BASE_APP + RVA_CAAP_VT) { NF_ORIG_ROUTE(c, owner); return; }
+    NF_CTRL = c;
+    uint8_t phone = 0; sread((uintptr_t)c + 0xF30, &phone, 1);
+    int was = OWNER; OWNER = owner;
+    if ((NF_MODE == 1 || NF_MODE == 2) && owner != OWNER_AA && phone) {
+        nf_note(c, "owner %d -> %d with the phone guiding: SUPPRESSED the factory NATIVE (Maps keeps navigation focus; mode %d)", was, owner, NF_MODE);
+        return;
+    }
+    NF_ORIG_ROUTE(c, owner);
+    nf_note(c, "owner %d -> %d: factory (%s to the phone)", was, owner, owner == OWNER_AA ? "PROJECTED" : "NATIVE");
+}
+static void nf_focus_hook(void *c, char focus) {  /* CAAPCtrlBase::onCBNaviFocusChange(bool) */
+    if (!c || rq((uintptr_t)c) != BASE_APP + RVA_CAAP_VT) { NF_ORIG_FOCUS(c, focus); return; }
+    NF_CTRL = c;
+    const char *how = " (no AA interface)";
+    if (NF_MODE && focus && OWNER == OWNER_CAR && (NF_MODE == 2 || NF_MODE == 3)) {
+        uint8_t phone = 0; sread((uintptr_t)c + 0xF30, &phone, 1);
+        uintptr_t iface = rq((uintptr_t)c + 0x70);
+        if (iface) {
+            if (NF_MODE == 2) {
+                *(volatile uint8_t *)((char *)c + 0xF30) = 1; NF_SNFC((void *)iface, 2);
+                nf_note(c, "phone asks for navigation focus while the car guides: PROJECTED answered directly, ApplicationManager NOT told (mode %d)", NF_MODE);
+            } else {
+                *(volatile uint8_t *)((char *)c + 0xF30) = 0; NF_SNFC((void *)iface, 1);
+                nf_note(c, "phone asks for navigation focus while the car guides: DENIED (NATIVE; mode %d car navigation wins)", NF_MODE);
+            }
+            return;
+        }
+        NF_ORIG_FOCUS(c, focus);
+    } else {
+        /* the phone releasing focus while the car does not own guidance: the factory only answers when its stored
+           state matches, so in modes 1/2 make sure the phone hears NATIVE */
+        int answer = NF_MODE && !focus && (NF_MODE == 1 || NF_MODE == 2) && OWNER != OWNER_AA;
+        uint8_t phone = 0; sread((uintptr_t)c + 0xF30, &phone, 1);
+        uintptr_t iface = rq((uintptr_t)c + 0x70);
+        NF_ORIG_FOCUS(c, focus);
+        if (answer && phone) { if (iface) { NF_SNFC((void *)iface, 1); how = " + NATIVE answered directly (the owner is not 111)"; } }
+        else if (iface) how = "";
+    }
+    nf_note(c, "phone %s navigation focus (owner %d): factory%s", focus ? "asks for" : "releases", OWNER, how);
+}
+/* a trampoline: the validated original prologue, then jump back behind it */
+static void *nf_tramp(uintptr_t at, const uint8_t *pro, size_t n) {
+    uint8_t *t = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (t == MAP_FAILED) return NULL;
+    memcpy(t, pro, n);
+    t[n] = 0x48; t[n + 1] = 0xb8; uintptr_t back = at + n; memcpy(t + n + 2, &back, 8); t[n + 10] = 0xff; t[n + 11] = 0xe0;
+    if (mprotect(t, 0x1000, PROT_READ | PROT_EXEC)) { munmap(t, 0x1000); return NULL; }
+    return t;
+}
+/* write 12 bytes at a slot, last byte first (the first instruction changes last) */
+static int nf_write12(uintptr_t at, const uint8_t *b) {
+    uintptr_t pg = at & ~0xFFFUL, len = ((at + 11 + 0x1000) & ~0xFFFUL) - pg;
+    if (mprotect((void *)pg, len, PROT_READ | PROT_WRITE | PROT_EXEC)) { lg("navfocus: mprotect: %s", strerror(errno)); return -1; }
+    for (int i = 11; i >= 0; i--) ((volatile uint8_t *)at)[i] = b[i];
+    mprotect((void *)pg, len, PROT_READ | PROT_EXEC);
+    return 0;
+}
+static int nf_install(void) {
+    uintptr_t ra = BASE_APP + RVA_NF_ROUTE, fa = BASE_APP + RVA_NF_FOCUS;
+    if (nf_landmarks()) return -2;
+    if (!NF_ORIG_ROUTE) NF_ORIG_ROUTE = (nf_route_fn)nf_tramp(ra, NF_ROUTE_PRO, sizeof NF_ROUTE_PRO);
+    if (!NF_ORIG_FOCUS) NF_ORIG_FOCUS = (nf_focus_fn)nf_tramp(fa, NF_FOCUS_PRO, sizeof NF_FOCUS_PRO);
+    if (!NF_ORIG_ROUTE || !NF_ORIG_FOCUS) return -3;
+    uint8_t ja[12] = { 0x48, 0xb8 }, jf[12] = { 0x48, 0xb8 };
+    uintptr_t h = (uintptr_t)nf_route_hook; memcpy(ja + 2, &h, 8); ja[10] = 0xff; ja[11] = 0xe0;
+    h = (uintptr_t)nf_focus_hook; memcpy(jf + 2, &h, 8); jf[10] = 0xff; jf[11] = 0xe0;
+    if (nf_write12(ra, ja)) return -4;
+    if (nf_write12(fa, jf)) { nf_write12(ra, NF_ROUTE_PRO); return -5; }
+    NF_HOOKED = 1;
+    return 0;
+}
+static void cmd_navfocus(char *a) {
+    while (*a == ' ') a++;
+    if (!*a || !strncmp(a, "status", 6)) {
+        long phone = -1;
+        if (NF_CTRL) { uint8_t v = 0; sread((uintptr_t)NF_CTRL + 0xF30, &v, 1); phone = v; }
+        lg("navfocus: mode %d = %s, hooks %s, landmarks %s (%d), owner %d (%s), phone focus %d, last: %s",
+           NF_MODE, nf_mode_name(NF_MODE), NF_HOOKED ? "IN" : "out", NF_OK ? "FAILED" : "VALIDATED", NF_OK, OWNER,
+           OWNER == OWNER_CAR ? "car navigation" : OWNER == OWNER_AA ? "Android Auto" : OWNER < 0 ? "unknown" : "none/other",
+           (int)phone, NF_LAST[0] ? NF_LAST : "-");
+        return;
+    }
+    char *e;
+    if (!strncmp(a, "owner ", 6)) {
+        a += 6; unsigned long v = (unsigned long)strtol(a, &e, 10);
+        if (e == a || v > 1000) { lg("navfocus: owner REFUSED '%s'", a); return; }
+        OWNER = (int)v; lg("navfocus: owner seeded = %d", OWNER);
+        if (NF_MODE) nf_json(NULL);
+        return;
+    }
+    long m = strtol(a, &e, 10);
+    if (e == a || (unsigned)m > 3) { lg("navfocus: REFUSED '%s' (0 stock, 1 AA wins, 2 both, 3 car wins)", a); return; }
+    if (m == 0) {
+        if (NF_HOOKED) {
+            if (nf_write12(BASE_APP + RVA_NF_ROUTE, NF_ROUTE_PRO) || nf_write12(BASE_APP + RVA_NF_FOCUS, NF_FOCUS_PRO)) {
+                lg("navfocus: REFUSED - %s failed (%d); stock behaviour kept", "restore", -1); return; }
+            NF_HOOKED = 0;
+        }
+        NF_MODE = 0; unlink(NF_JSON);
+        lg("navfocus: mode 0 = stock; factory bytes restored");
+        return;
+    }
+    if (NF_OK) { lg("navfocus: REFUSED - landmarks failed (%d); stock behaviour kept", NF_OK); return; }
+    if (NF_HOOKED != 1) {
+        int r = nf_install();
+        if (r) { lg("navfocus: REFUSED - %s failed (%d); stock behaviour kept", "install", r); NF_MODE = 0; unlink(NF_JSON); return; }
+    }
+    NF_MODE = (int)m;
+    lg("navfocus: mode %d = %s; slots detoured (0x75D90, 0x7C8D0); owner %d", NF_MODE, nf_mode_name(NF_MODE), OWNER);
+    nf_json(NULL);
+}
+
 static void cmd_start(char *args) {
     if (SESSION || BRIDGE_ON) { lg("start: REFUSED - session/bridge active (stop first)"); return; }
     char ip[64], ssid[64], psk[96], bssid[32], f[16] = ""; int port;
@@ -756,6 +960,7 @@ static void *worker(void *u) {
             else { int d = atoi(line + 11); OPEN_DELAY = d > 0 && d < 120 ? d : 4; AUTOOPEN = 1; watch_start();
                    lg("autoopen: ON (once per phone session, %d s after AA is enabled, only if it is not already in front)", OPEN_DELAY); } }
         else if (!strcmp(line, "autoopen off")) { AUTOOPEN = 0; lg("autoopen: OFF"); }
+        else if (!strncmp(line, "navfocus", 8)) cmd_navfocus(line + 8);
         else if (!strcmp(line, "fg")) { if (AA_OK) lg("fg: REFUSED - landmarks failed (%d)", AA_OK); else invoke_videochange(); }
         else lg("unknown command");
     }
@@ -776,5 +981,7 @@ __attribute__((constructor)) static void ndg_init(void) {
     lg("landmarks %s", OK_LANDMARKS ? "VALIDATED" : "FAILED -> only 'status' is accepted");
     AA_OK = OK_LANDMARKS ? aa_landmarks() : -9;
     lg("AA start-up landmarks (notice read @0x7D910, global @0x436A08, key string) %s (%d)", AA_OK ? "FAILED -> aastate/notice/autoopen/fg refused" : "VALIDATED", AA_OK);
+    NF_OK = OK_LANDMARKS ? nf_landmarks() : -9;
+    lg("navigation-focus landmarks (slots 0x75D90 / 0x7C8D0, sendNaviFocusChange GOT) %s (%d)", NF_OK ? "FAILED -> navfocus stays stock" : "VALIDATED", NF_OK);
     pthread_t t; pthread_create(&t, NULL, worker, NULL); pthread_detach(t);   /* return to dlopen fast */
 }

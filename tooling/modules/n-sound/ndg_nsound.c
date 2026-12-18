@@ -95,6 +95,11 @@ static void bq_bp(bq_t *f, double fc, double q){            /* RBJ band-pass, 0 
 static void bq_lp(bq_t *f, double fc, double q){
   if (fc > SR*0.45) fc = SR*0.45; double w = 2*M_PI*fc/SR, al = sin(w)/(2*q), c = cos(w), a0 = 1 + al;
   f->b0 = (1-c)/2/a0; f->b1 = (1-c)/a0; f->b2 = f->b0; f->a1 = -2*c/a0; f->a2 = (1-al)/a0; }
+static void bq_hs(bq_t *f, double fc, double db){            /* RBJ high shelf, slope 1 */
+  double A = pow(10, db / 40), w = 2*M_PI*fc/SR, c = cos(w), al = sin(w)/2 * sqrt(2), sq = 2*sqrt(A)*al;
+  double a0 = (A+1) - (A-1)*c + sq;
+  f->b0 = A*((A+1) + (A-1)*c + sq)/a0; f->b1 = -2*A*((A-1) + (A+1)*c)/a0; f->b2 = A*((A+1) + (A-1)*c - sq)/a0;
+  f->a1 = 2*((A-1) - (A+1)*c)/a0; f->a2 = ((A+1) - (A-1)*c - sq)/a0; }
 static void bq_hp(bq_t *f, double fc, double q){
   double w = 2*M_PI*fc/SR, al = sin(w)/(2*q), c = cos(w), a0 = 1 + al;
   f->b0 = (1+c)/2/a0; f->b1 = -(1+c)/a0; f->b2 = f->b0; f->a1 = -2*c/a0; f->a2 = (1-al)/a0; }
@@ -103,8 +108,11 @@ static inline double bq(bq_t *f, double x){                 /* transposed direct
 
 /* ------------------------------------------------------------------ inputs + settings */
 typedef struct { double spd, tq, mkw, lon; int rgl, ap, brk, prnd, fresh; } in_t;      /* ap/brk/prnd -1 = not in the feed */
-typedef struct { int prof, vol, pops, shifts, paddle, idle_s, maxkmh, fly, reverb, start, prnd, lift, popvol; } set_t;
-static set_t S = { 0, 50, 1, 1, 1, 20, 0, 2, 1, 1, 1, 1, 40 };
+typedef struct { int prof, vol, pops, shifts, paddle, idle_s, maxkmh, fly, reverb, start, prnd, lift, popvol;
+                 int headroom, punch, cr_s, cr_pct, cr_tol; } set_t;
+/* v3.3 (2026-12-17): headroom (re-added: the stick's last build had it, its source was lost), punch (presence for small car
+   speakers), cruise (quieter at a steady speed) */
+static set_t S = { 3, 50, 0, 1, 1, 20, 0, 2, 1, 1, 1, 1, 40,   1, 2, 0, 40, 5 };
 static const char *p_choices = "/tmp/.ndg_tap/aa";   /* the hub's choice files (NSOUND_<KEY>_<v>, newest atime = the latest pick) */
 
 static const char *p_fast = "/tmp/.ndg_fast.json", *p_status = "/tmp/.ndg_nsound.json", *p_set = "/tmp/.ndg_settings.conf";
@@ -129,11 +137,17 @@ static void read_settings(void){
   S.prnd = geti(b, "NSOUND_PRND", S.prnd) ? 1 : 0;
   S.lift = (int)clampd(geti(b, "NSOUND_LIFT", S.lift), 0, 2);
   S.popvol = (int)clampd(geti(b, "NSOUND_POPVOL", S.popvol), 0, 100);
+  S.headroom = (int)clampd(geti(b, "NSOUND_HEADROOM", S.headroom), 0, 12);
+  S.punch = (int)clampd(geti(b, "NSOUND_PUNCH", S.punch), 0, 4);
+  S.cr_s = (int)clampd(geti(b, "NSOUND_CRUISE_S", S.cr_s), 0, 60);
+  S.cr_pct = (int)clampd(geti(b, "NSOUND_CRUISE_PCT", S.cr_pct), 0, 90);
+  S.cr_tol = (int)clampd(geti(b, "NSOUND_CRUISE_TOL", S.cr_tol), 1, 20);
   /* a pick on the hub page applies at once (the save tap that rewrites the settings file can take seconds): for each
      NSOUND_ key the newest-atime choice file wins if it is newer than the settings file */
   struct stat ss; time_t smt = stat(p_set, &ss) == 0 ? ss.st_mtime : 0;
   DIR *d = p_choices ? opendir(p_choices) : NULL; if (!d) return;
-  static const char *K[] = { "PROFILE", "VOL", "POPS", "SHIFTS", "PADDLE", "FLY", "REVERB", "START", "PRND", "LIFT", "IDLE_S", "POPVOL" }; enum { NK = 12 };
+  static const char *K[] = { "PROFILE", "VOL", "POPS", "SHIFTS", "PADDLE", "FLY", "REVERB", "START", "PRND", "LIFT", "IDLE_S", "POPVOL",
+                              "HEADROOM", "PUNCH", "CRUISE_S", "CRUISE_PCT", "CRUISE_TOL" }; enum { NK = 17 };
   time_t best[NK] = {0}; int val[NK] = {0};
   struct dirent *e; char path[512];
   while ((e = readdir(d))){
@@ -148,7 +162,10 @@ static void read_settings(void){
       case 2: S.pops = (int)clampd(val[k], 0, 3); break; case 3: S.shifts = val[k] ? 1 : 0; break; case 4: S.paddle = val[k] ? 1 : 0; break;
       case 5: S.fly = (int)clampd(val[k], 1, 3); break; case 6: S.reverb = (int)clampd(val[k], 0, 3); break;
       case 7: S.start = (int)clampd(val[k], 0, 2); break; case 8: S.prnd = val[k] ? 1 : 0; break; case 9: S.lift = (int)clampd(val[k], 0, 2); break;
-      case 10: S.idle_s = (int)clampd(val[k], 0, 3600); break; case 11: S.popvol = (int)clampd(val[k], 0, 100); break; } } }
+      case 10: S.idle_s = (int)clampd(val[k], 0, 3600); break; case 11: S.popvol = (int)clampd(val[k], 0, 100); break;
+      case 12: S.headroom = (int)clampd(val[k], 0, 12); break; case 13: S.punch = (int)clampd(val[k], 0, 4); break;
+      case 14: S.cr_s = (int)clampd(val[k], 0, 60); break; case 15: S.cr_pct = (int)clampd(val[k], 0, 90); break;
+      case 16: S.cr_tol = (int)clampd(val[k], 1, 20); break; } } }
 
 static int jnum(const char *b, const char *key, double *v){        /* "key":<number> (first match) */
   char k[32]; snprintf(k, sizeof k, "\"%s\":", key); const char *p = strstr(b, k); if (!p) return 0;
@@ -184,6 +201,9 @@ static struct {
   double pop, pop_ph, pop_f; bq_t crL, crR;                         /* v3 bangs: snap (band-passed) + body + thump */
   double evf, evph[16], evlfo[8]; bq_t ewL, ewR;                    /* v3 Electric+: glide pitch, pad partials, LFOs, warp */
   double lim;                                                       /* v3 output limiter gain */
+  bq_t puHL, puHR, puSL, puSR; int pu_set;                          /* v3.3 punch: high-pass + presence shelf (pu_set = level built) */
+  float cr_mn[120], cr_mx[120], cr_tmn[120], cr_tmx[120]; int cr_n, cr_i; /* v3.3 cruise: 0.5 s buckets of speed / throttle min-max */
+  double cr_t, cr_bmn, cr_bmx, cr_btmn, cr_btmx, cr_g, cr_since;     /* current bucket, ducking gain (1 = full), steady since (s) */
 } E;
 static int g_cal;                                /* calibrate(): sample() returns the raw signal (no master / limiter) */
 #define STN 4096
@@ -231,6 +251,31 @@ static void shift_to(int g, int up, const char *why){
   if (up){ E.cut = E.thr > 0.3 ? 0.075 : 0.04; if (E.thr > (S.pops == 3 ? 0.3 : 0.55)) bang(0.75 + 0.3*rnd()); }
   else { E.blip = 0.16; E.blip_rpm = E.spd * E.gk[g-1] * 1.07; E.crackle_t = 0.7; }
   char b[64]; snprintf(b, sizeof b, "%s %d (%s)", up ? "upshift" : "downshift", g, why); ev(b); }
+
+/* v3.3 cruise (NSOUND_CRUISE_S > 0): after holding a steady speed for CRUISE_S seconds the engine gets CRUISE_PCT % quieter,
+   over ~3 s. Steady = over the last CRUISE_S s the speed stayed within +-CRUISE_TOL % of its average (at least 1 km/h) and the
+   throttle moved by less than 0.25. Accelerating, braking or a pedal change brings it back up gradually (~1.5 s). Below
+   10 km/h it never ducks. Returns the gain (1 = full). Buckets of 0.5 s, min / max per bucket, up to 60 s. */
+static double cruise(double dt){
+  if (E.cr_g <= 0) E.cr_g = 1;
+  if (S.cr_s <= 0 || S.cr_pct <= 0 || E.spd < 10){ E.cr_n = 0; E.cr_t = 0; E.cr_since = 0; E.cr_g += (1 - E.cr_g) * fmin(1, dt / 1.5); return E.cr_g; }
+  if (E.cr_t == 0){ E.cr_bmn = E.cr_bmx = E.spd; E.cr_btmn = E.cr_btmx = E.thr; }
+  E.cr_bmn = fmin(E.cr_bmn, E.spd); E.cr_bmx = fmax(E.cr_bmx, E.spd); E.cr_btmn = fmin(E.cr_btmn, E.thr); E.cr_btmx = fmax(E.cr_btmx, E.thr);
+  E.cr_t += dt;
+  if (E.cr_t >= 0.5){ E.cr_mn[E.cr_i] = E.cr_bmn; E.cr_mx[E.cr_i] = E.cr_bmx; E.cr_tmn[E.cr_i] = E.cr_btmn; E.cr_tmx[E.cr_i] = E.cr_btmx;
+    E.cr_i = (E.cr_i + 1) % 120; if (E.cr_n < 120) E.cr_n++; E.cr_t = 0; }
+  int need = S.cr_s * 2; if (need > 120) need = 120;
+  int steady = 0;
+  if (E.cr_n >= need){ double mn = 1e9, mx = -1e9, tmn = 1e9, tmx = -1e9, sum = 0;
+    for (int k = 1; k <= need; k++){ int j = (E.cr_i - k + 120) % 120; mn = fmin(mn, E.cr_mn[j]); mx = fmax(mx, E.cr_mx[j]);
+      tmn = fmin(tmn, E.cr_tmn[j]); tmx = fmax(tmx, E.cr_tmx[j]); sum += 0.5 * (E.cr_mn[j] + E.cr_mx[j]); }
+    double avg = sum / need, tol = fmax(1.0, avg * S.cr_tol / 100.0);
+    steady = mx - avg <= tol && avg - mn <= tol && tmx - tmn < 0.25
+             && fabs(E.spd - avg) <= tol && E.thr >= tmn - 0.1 && E.thr <= tmx + 0.1; }   /* the live value too: react at once */
+  double tgt = steady ? 1 - S.cr_pct / 100.0 : 1;
+  if (steady && E.cr_since == 0){ E.cr_since = E.clock; ev("cruise: quieter"); } else if (!steady && E.cr_since > 0){ E.cr_since = 0; ev("cruise: back up"); }
+  E.cr_g += (tgt - E.cr_g) * fmin(1, dt / (tgt < E.cr_g ? 3.0 : 1.5));
+  return E.cr_g; }
 
 /* control update, every BLK samples */
 static void control(const in_t *in, double dt){
@@ -358,6 +403,7 @@ static void control(const in_t *in, double dt){
   double m = 2.0 * pow(S.vol / 50.0, S.vol > 50 ? 2.2 : 1.3) * pnorm[E.pi];  /* v3: 50 % = ~2x the old 100 %; v3.2: steeper above 50 (100 % ~ 9x) - the limiter holds the peaks */
   if (!in->fresh) m = 0;
   if (S.maxkmh > 0 && E.spd > S.maxkmh) m = 0;
+  m *= cruise(dt);
   E.mtgt = m * E.off_fade;
   if (E.ev_t > 0 && E.clock - E.ev_t > 3) E.ev[0] = 0;
 }
@@ -492,13 +538,31 @@ static void sample(double *oL, double *oR){
   E.dcL = L - E.dcxL + 0.995 * E.dcL; E.dcxL = L; E.dcR = R - E.dcxR + 0.995 * E.dcR; E.dcxR = R;
   if (g_cal){ *oL = E.dcL; *oR = E.dcR; return; }
   E.master += (E.mtgt - E.master) * (1.0 / (0.05 * SR));
+  /* v3.3 punch (NSOUND_PUNCH 0-4, default 2): car door speakers and ears hardly hear the engine's sub-bass, which used most of
+     the level (at 100 % RMS -7 dBFS, yet far quieter than music). A high-pass takes out what the speakers cannot play and a
+     presence shelf lifts the firing harmonics and the exhaust rasp: much louder at the same peak level. 0 = the old sound. */
+  double xL = E.dcL, xR = E.dcR;
+  if (S.punch > 0){
+    if (E.pu_set != S.punch){ static const double HP[5] = { 0, 90, 120, 150, 160 }, DB[5] = { 0, 3, 5, 7, 8 };
+      bq_hp(&E.puHL, HP[S.punch], 0.7); bq_hp(&E.puHR, HP[S.punch], 0.7); bq_hs(&E.puSL, 650, DB[S.punch]); bq_hs(&E.puSR, 650, DB[S.punch]);
+      E.puHL.z1 = E.puHL.z2 = E.puHR.z1 = E.puHR.z2 = E.puSL.z1 = E.puSL.z2 = E.puSR.z1 = E.puSR.z2 = 0; E.pu_set = S.punch; }
+    xL = bq(&E.puSL, bq(&E.puHL, xL)); xR = bq(&E.puSR, bq(&E.puHR, xR)); }
+  else E.pu_set = 0;
+  /* NSOUND_HEADROOM (dB, 0-12): the output ceiling below full scale, room for music mixed on top in the media dmix */
+  double ce = pow(10, -S.headroom / 20.0);
   /* v3 output: peak limiter (instant attack, 120 ms release) to 0.97, then a soft knee above 0.85 (ceiling ~0.95 = -0.5 dBFS;
      v2 was a tanh to 0.7 = -3 dBFS and quiet) */
-  double yL = E.dcL * E.master, yR = E.dcR * E.master, pkk = fmax(fabs(yL), fabs(yR));
-  if (pkk * E.lim > 0.97) E.lim = 0.97 / pkk; else E.lim += (1.0 - E.lim) * (1.0 / (0.12 * SR));
+  double yL = xL * E.master, yR = xR * E.master, pkk = fmax(fabs(yL), fabs(yR));
+  if (pkk * E.lim > 0.97 * ce) E.lim = 0.97 * ce / pkk; else E.lim += (1.0 - E.lim) * (1.0 / (0.12 * SR));
   yL *= E.lim; yR *= E.lim;
-  *oL = fabs(yL) <= 0.85 ? yL : copysign(0.85 + 0.13 * tanh((fabs(yL) - 0.85) / 0.13), yL);
-  *oR = fabs(yR) <= 0.85 ? yR : copysign(0.85 + 0.13 * tanh((fabs(yR) - 0.85) / 0.13), yR);
+  if (S.punch > 0){   /* punch: drive the limited signal into a tanh saturator (denser and louder at the same peak; an engine
+                         takes the added harmonics well). Only from 30 % volume up, rising to full drive at 100 %. */
+    static const double DR[5] = { 1, 1.8, 2.8, 4.0, 5.5 };
+    double dr = 1 + (DR[S.punch] - 1) * clampd((S.vol - 30) / 70.0, 0, 1), c9 = 0.97 * ce;
+    if (dr > 1.001){ double nrm = c9 / tanh(dr); *oL = nrm * tanh(dr * yL / c9); *oR = nrm * tanh(dr * yR / c9); return; } }
+  double kn = 0.85 * ce, kr = 0.13 * ce;
+  *oL = fabs(yL) <= kn ? yL : copysign(kn + kr * tanh((fabs(yL) - kn) / kr), yL);
+  *oR = fabs(yR) <= kn ? yR : copysign(kn + kr * tanh((fabs(yR) - kn) / kr), yR);
   double a = fabs(*oL) > fabs(*oR) ? fabs(*oL) : fabs(*oR); if (a > E.pk) E.pk = a;
 }
 
@@ -539,9 +603,16 @@ static void demo_input(double t, in_t *in){
 /* ------------------------------------------------------------------ output */
 static int out_fd = 1; static volatile sig_atomic_t stop_req;
 static void on_term(int s){ (void)s; stop_req = 1; }
+/* start-up / stall timing (why N Sound can be silent for seconds after Start): the first block's wall time, and every
+   write into aplay's pipe that blocks >= 150 ms (aplay not reading = the audio device is not taking data). */
+static long g_nblocked, g_first_logged; static double g_t_start, g_blocked_s;
 static int put_block(int16_t *buf, int frames){
-  const char *b = (const char *)buf; size_t n = (size_t)frames * 4;
+  const char *b = (const char *)buf; size_t n = (size_t)frames * 4; double t1 = now_s();
   while (n){ ssize_t w = write(out_fd, b, n); if (w < 0){ if (errno == EINTR) continue; return -1; } b += w; n -= w; }
+  double dt = now_s() - t1;
+  if (!g_first_logged){ g_first_logged = 1; fprintf(stderr, "timing: first audio block written %.3f s after the synth started\n", now_s() - g_t_start); }
+  if (dt >= 0.15){ g_nblocked++; g_blocked_s += dt;
+    if (g_nblocked <= 20) fprintf(stderr, "timing: write to aplay blocked %.3f s at %.1f s after start (aplay not reading)\n", dt, now_s() - g_t_start); }
   return 0; }
 static void write_status(const in_t *in, const char *st, double in_age){
   if (!strcmp(p_status, "-")) return;
@@ -549,20 +620,26 @@ static void write_status(const in_t *in, const char *st, double in_age){
   struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
   fprintf(o, "{\"T\":%ld,\"st\":\"%s\",\"pf\":\"%s\",\"pi\":%d,\"rpm\":%.0f,\"g\":%d,\"ng\":%d,\"red\":%.0f,\"ld\":%.2f,\"ov\":%.2f,\"thr\":%.2f,"
              "\"spd\":%.1f,\"tq\":%.1f,\"ap\":%d,\"brk\":%d,\"rgl\":%d,\"hold\":%.1f,\"vol\":%d,\"fly\":%d,\"rv\":%d,\"pops\":%d,\"pk\":%.2f,\"nshift\":%ld,\"npop\":%ld,"
-             "\"in_age\":%.1f,\"on\":%d,\"prnd\":%d,\"start\":%d,\"lift\":%d,\"ev\":\"%s\"}\n",
+             "\"in_age\":%.1f,\"on\":%d,\"prnd\":%d,\"start\":%d,\"lift\":%d,\"cr\":%.2f,\"ev\":\"%s\"}\n",
           (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000, st, E.p->name, E.pi, E.rpm, E.p->synth ? 0 : (E.neutral ? 0 : E.gear), E.p->ngear, E.p->redline,
           E.load, E.ovr, E.thr, E.spd, E.tq, in->ap, E.brk, in->rgl, E.hold > 0 ? E.hold : 0, S.vol, S.fly, S.reverb, S.pops, E.pk, E.nshift, E.npop,
-          in_age, E.engine_on, E.prnd, S.start, S.lift, E.ev);
+          in_age, E.engine_on, E.prnd, S.start, S.lift, E.cr_g > 0 ? E.cr_g : 1, E.ev);
   fclose(o); rename(tmp, p_status); E.pk = 0; }
 
 /* real-time loop: live feed / demo / tone */
 static int realtime(int mode, double secs){            /* mode 0 live, 1 demo, 2 tone */
   signal(SIGTERM, on_term); signal(SIGINT, on_term); signal(SIGHUP, on_term); signal(SIGPIPE, SIG_IGN);
-  fcntl(out_fd, 1031 /* F_SETPIPE_SZ */, 4096);          /* small pipe -> ~20 ms of latency instead of ~340 ms */
+  /* synth pipe cushion (beckershoff d02d4d2): NS_PIPE_MS (NSOUND_PIPE_MS, 20..1000, default 20 = the old 4 KB pipe, ~20 ms).
+     More rides out head-unit CPU stalls that underrun aplay, at the cost of about that much more lag behind the pedal. */
+  int pms; { const char *pe = getenv("NS_PIPE_MS"); pms = pe ? atoi(pe) : 20; if (pms < 20) pms = 20; if (pms > 1000) pms = 1000; }
+  fcntl(out_fd, 1031 /* F_SETPIPE_SZ */, pms <= 20 ? 4096 : pms * SR * 2 * 2 / 1000);
+  double ahead_max = pms * 0.85 / 1000.0; if (ahead_max < 0.15) ahead_max = 0.15;   /* produce up to this far ahead (keeps the pipe full) */
+  g_t_start = now_s();
   read_settings(); calibrate(); memset(&E, 0, sizeof E); engine_init(S.prof); E.engine_on = 1; E.rgl_prev = -1; E.prnd_prev = -1; E.prnd = -1; engine_wake(0);
   g_logev = 1; double nsum = 0;
-  fprintf(stderr, "ndg_nsound %s: profile %d %s vol %d pops %d shifts %d paddle %d fly %d idle_s %d maxkmh %d\n",
-          mode == 0 ? "run" : (mode == 1 ? "demo" : "tone"), S.prof, P[S.prof].name, S.vol, S.pops, S.shifts, S.paddle, S.fly, S.idle_s, S.maxkmh);
+  fprintf(stderr, "ndg_nsound %s: profile %d %s vol %d pops %d shifts %d paddle %d fly %d idle_s %d maxkmh %d headroom %d punch %d cruise %d s -%d%% +-%d%%\n",
+          mode == 0 ? "run" : (mode == 1 ? "demo" : "tone"), S.prof, P[S.prof].name, S.vol, S.pops, S.shifts, S.paddle, S.fly, S.idle_s, S.maxkmh,
+          S.headroom, S.punch, S.cr_s, S.cr_pct, S.cr_tol);
   int16_t buf[BLK * 2]; in_t in = { .ap = -1, .brk = -1, .rgl = -1, .prnd = -1 }; double T = -1, lastT = -1, lastTchg = now_s(), t0 = now_s();
   double nset = 0, nstat = 0, nin = 0; long nblk = 0; double fade_out = -1; int last = 0;   /* fade_out >= 0: stopping */
   for (;;){
@@ -588,12 +665,12 @@ static int realtime(int mode, double secs){            /* mode 0 live, 1 demo, 2
     if (put_block(buf, BLK) < 0) return 3;                 /* aplay gone */
     nblk++;
     if (t >= nsum){ nsum = t + 10; time_t tt = time(NULL); struct tm tm; localtime_r(&tt, &tm);
-      fprintf(stderr, "%02d:%02d:%02d sum: st %s fresh %d in_age %.1f | spd %.1f ap %d brk %d rgl %d tq %.1f | rpm %.0f gear %d load %.2f ovr %.2f on %d | prof %d vol %d fly %d | pops %ld shifts %ld\n",
-              tm.tm_hour, tm.tm_min, tm.tm_sec, mode ? "demo/tone" : (!in.fresh ? "no-data" : (E.engine_on ? "run" : "auto-stop")), in.fresh, now_s() - lastTchg,
+      fprintf(stderr, "%02d:%02d:%02d sum: lag %.2f blk %ld/%.1fs | st %s fresh %d in_age %.1f | spd %.1f ap %d brk %d rgl %d tq %.1f | rpm %.0f gear %d load %.2f ovr %.2f on %d | prof %d vol %d fly %d | pops %ld shifts %ld\n",
+              tm.tm_hour, tm.tm_min, tm.tm_sec, (now_s() - t0) - t, g_nblocked, g_blocked_s, mode ? "demo/tone" : (!in.fresh ? "no-data" : (E.engine_on ? "run" : "auto-stop")), in.fresh, now_s() - lastTchg,
               in.spd, in.ap, in.brk, in.rgl, in.tq, E.rpm, E.gear, E.load, E.ovr, E.engine_on, S.prof, S.vol, S.fly, E.npop, E.nshift); }
     if (t >= nstat){ write_status(&in, mode == 1 ? "demo" : (mode == 2 ? "tone" : (!in.fresh ? "no-data" : (E.engine_on ? "run" : "auto-stop"))), now_s() - lastTchg); nstat = t + 0.2; }
     if (last) break;
-    double ahead = t - (now_s() - t0); if (ahead > 0.15) usleep((useconds_t)((ahead - 0.1) * 1e6));   /* /dev/null etc. */
+    double ahead = t - (now_s() - t0); if (ahead > ahead_max) usleep((useconds_t)((ahead - (ahead_max - 0.05)) * 1e6));   /* /dev/null etc. */
   }
   if (strcmp(p_status, "-")){ FILE *o = fopen(p_status, "w"); if (o){ fprintf(o, "{\"T\":0,\"st\":\"stopped\",\"pf\":\"%s\",\"pi\":%d}\n", E.p->name, E.pi); fclose(o); } }
   return 0; }
@@ -611,6 +688,9 @@ static int render(const char *src, const char *dst, int prof){
   if (getenv("NSOUND_SHIFTS")) S.shifts = atoi(getenv("NSOUND_SHIFTS")); if (getenv("NSOUND_IDLE_S")) S.idle_s = atoi(getenv("NSOUND_IDLE_S"));
   if (getenv("NSOUND_START")) S.start = atoi(getenv("NSOUND_START")); if (getenv("NSOUND_PRND")) S.prnd = atoi(getenv("NSOUND_PRND"));
   if (getenv("NSOUND_LIFT")) S.lift = atoi(getenv("NSOUND_LIFT")); if (getenv("NSOUND_REVERB")) S.reverb = atoi(getenv("NSOUND_REVERB"));
+  if (getenv("NSOUND_HEADROOM")) S.headroom = (int)clampd(atoi(getenv("NSOUND_HEADROOM")), 0, 12); if (getenv("NSOUND_PUNCH")) S.punch = (int)clampd(atoi(getenv("NSOUND_PUNCH")), 0, 4);
+  if (getenv("NSOUND_CRUISE_S")) S.cr_s = atoi(getenv("NSOUND_CRUISE_S")); if (getenv("NSOUND_CRUISE_PCT")) S.cr_pct = atoi(getenv("NSOUND_CRUISE_PCT"));
+  if (getenv("NSOUND_CRUISE_TOL")) S.cr_tol = atoi(getenv("NSOUND_CRUISE_TOL"));
   calibrate(); memset(&E, 0, sizeof E); engine_init(S.prof); E.engine_on = 1; E.rgl_prev = -1; E.prnd_prev = -1; E.prnd = -1; engine_wake(0);
   int demo = !strcmp(src, "demo"); FILE *tr = demo ? NULL : fopen(src, "r");
   if (!demo && !tr){ perror(src); fclose(o); return 1; }

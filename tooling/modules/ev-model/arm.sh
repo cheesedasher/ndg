@@ -3,7 +3,8 @@
 # MENU-DESC: Tap BEFORE plugging in or connecting the phone. Loads into the running Android Auto app (no restart); Maps then plans charge stops.
 # ACTIVE + RAM-only + reboot-reversible. Loads ev_aa_model.so (v2) INTO THE ALREADY-RUNNING AppProjection with
 # ndg_inject (guarded ptrace dlopen, the same injector 76 uses). Nothing is restarted. Covers wired USB and
-# wireless AA (one projection process). Passive data: SoC from session D-Bus /PhevInterface. never transmits, no MICOM.
+# wireless AA (one projection process). Passive data: SoC from ndg_canrx's CAN decode (else session D-Bus /PhevInterface,
+# strictly validated); per-car battery/curve data from cars.json (compiled in). Never transmits, no MICOM.
 #
 # What the shim does once loaded (all validated against libreceiver-lib sha256 124796e1...; see ev_aa_model_shim.c):
 #   swaps 5 pointers, each checked against its original value first, original kept, restorable:
@@ -19,14 +20,20 @@
 # Revert: NDG_REVERT=1 -> 'disarm' in place (all 5 pointers restored, sender stops, no restart). The .so stays
 #   mapped but inert. EV_AA_REVERT_RESTART=1 additionally restarts AppProjection to unmap it. Reboot also reverts.
 # Re-run while loaded -> just re-arms (ndg_inject refuses a second load by design).
-# Tunables: EV_AA_CAPACITY_WH (default: the car BMS value from CAN 0x56D when ndg_canrx has it, else 49000 = the Inster)
-#   EV_AA_CURVE (auto = the charging curve only on an Inster, 1 always, 0 never; no curve = Maps shows charge time unknown)  EV_AA_SOC (0..100 bench override)  EV_AA_OUTSIDE_TEMP  EV_AA_ROAD_A
+# Tunables: EV_AA_CAPACITY_WH (default: the hub setting AA_EV_CAP_WH if > 0, else the car BMS value from CAN 0x56D when
+#   ndg_canrx has it, else the car's cars.json entry, else 49000) EV_AA_CAR (force a cars.json id, or "fallback")
+#   EV_AA_CURVE (auto = the car's cars.json curve if it has one, 1 = also the Inster's on a car without one, 0 never; no curve = Maps
+#   shows charge time unknown)  EV_AA_SOC (0..100 bench override)  EV_AA_OUTSIDE_TEMP  EV_AA_ROAD_A
 #   EV_AA_FUEL_FIX (1: add FuelType ELECTRIC if missing)  EV_AA_CONNECTORS ("2,5"=Type2+CCS2, only if none advertised)
 #   EV_AA_WAIT (s to wait for AppProjection to appear, default 60; boot use: 240)
 #   EV_AA_WATCH (s to keep copying the shim log to the stick in the background, default 900; 0 = off)
 . "$(dirname "$0")/../_common.sh"
 
 BIN="$NDG_CODE/bin"
+<<<<<<< HEAD
+=======
+# libreceiver-lib.so: 260128, 260319, 240710 (community: an Ioniq 5 AU owner's binaries; every landmark validated, 5/5 hooks armed)
+>>>>>>> upstream/develop
 EXP_RCV=124796e1c62220f62471d4ea8fb0372fdf90049aca698cd2284c594d26541718,0d71cefcd2b091c00cf6bc027c71b03552151ffa652bfef6d484534b94e5c563,4b676f817032513515967ed2dd308e811b737858b9ad180990fec70336e838dd
 SO=ev_aa_model.so
 CONF=/tmp/ev_aa_model.conf
@@ -85,19 +92,35 @@ nprobe(){ [ -f "$(dirname "$0")/../android-auto/_aa_notice_probe.sh" ] && sh "$(
 nprobe "85-before-ev-inject"
 v1_cleanup
 got=$(sha256sum /app/lib/libreceiver-lib.so 2>/dev/null | cut -c1-64)
-case ",$EXP_RCV," in *",${got:-none},"*) true;; *) false;; esac && echo "  fingerprint OK  /app/lib/libreceiver-lib.so" >>"$L" || { mark "REFUSED: libreceiver-lib.so differs from the validated 260128/260319 builds (got $got)"; finish 2; }
+case ",$EXP_RCV," in *",${got:-none},"*) true;; *) false;; esac && echo "  fingerprint OK  /app/lib/libreceiver-lib.so" >>"$L" || { mark "REFUSED: libreceiver-lib.so differs from the validated 260128/260319/240710 builds (got $got)"; finish 2; }
 for f in ndg_inject "$SO"; do [ -f "$BIN/$f" ] || { mark "REFUSED: missing $BIN/$f"; finish 3; }; done
 W=${EV_AA_WAIT:-60}; i=0
 # 0.5 s polls: a wired phone can connect seconds after AppProjection starts; arm before that
 while [ -z "$P" ] && [ $i -lt $((W*2)) ]; do sleep 0.5 2>/dev/null || { sleep 1; i=$((i+1)); }; i=$((i+1)); P=$(pidof1 AppProjection); done; i=$((i/2))
 [ -n "$P" ] || { mark "REFUSED: AppProjection not running (waited ${W}s)"; finish 3; }
+# fresh boot: AppProjection is restarted once ~30-40 s after start-up -> wait for a pid that stays (android-auto/_aa_pid.sh;
+# 8 s watched, immediate on a warm head unit). On-car the injectors used the first pid and STOPped "alive=NO".
+. "$NDG_MODS/android-auto/_aa_pid.sh"
+_sp=$(aa_stable_pid AppProjection "${AA_STABLE_S:-8}" 60 "$L"); [ -n "$_sp" ] && P=$_sp
 echo "  AppProjection pid=$P smack=$(cat /proc/$P/attr/current 2>/dev/null) TracerPid=$(sed -n 's/^TracerPid:[[:space:]]*//p' /proc/$P/status)" >>"$L"
 
 sec "S1 config + control files (tmpfs only)"
 DS=$(command -v dbus-send 2>/dev/null)
+# battery size: EV_AA_CAPACITY_WH (env, by hand) > the hub setting AA_EV_CAP_WH (Android Auto page; 0 = auto: the car's BMS
+# value, else its cars.json entry, else the fallback). core/settings-apply.sh rewrites the line + "reload"s on a change.
+if [ -z "${EV_AA_CAPACITY_WH:-}" ]; then
+  _c=$(sed -n 's/^AA_EV_CAP_WH=\([0-9]*\).*/\1/p' /tmp/.ndg_settings.conf 2>/dev/null | head -n 1)
+  [ "${_c:-0}" -gt 1000 ] 2>/dev/null && EV_AA_CAPACITY_WH=$_c && echo "  battery size from the hub setting AA_EV_CAP_WH=$_c Wh" >>"$L"
+fi
+# the same setting under Oldcustard's name, EV_AA_CAPACITY_WH= in the settings (used when AA_EV_CAP_WH gives no size)
+if [ -z "${EV_AA_CAPACITY_WH:-}" ]; then
+  _c=$(sed -n 's/^EV_AA_CAPACITY_WH=\([0-9]*\).*/\1/p' /tmp/.ndg_settings.conf 2>/dev/null | head -n 1)
+  [ "${_c:-0}" -gt 1000 ] 2>/dev/null && EV_AA_CAPACITY_WH=$_c && echo "  battery size from the setting EV_AA_CAPACITY_WH=$_c Wh" >>"$L"
+fi
 {
   [ -n "${EV_AA_CAPACITY_WH:-}" ] && echo "EV_AA_CAPACITY_WH=$EV_AA_CAPACITY_WH"
   [ -n "${EV_AA_CURVE:-}" ]        && echo "EV_AA_CURVE=$EV_AA_CURVE"
+  [ -n "${EV_AA_CAR:-}" ]          && echo "EV_AA_CAR=$EV_AA_CAR"
   [ -n "${EV_AA_SOC:-}" ]          && echo "EV_AA_SOC=$EV_AA_SOC"
   [ -n "${EV_AA_OUTSIDE_TEMP:-}" ] && echo "EV_AA_OUTSIDE_TEMP=$EV_AA_OUTSIDE_TEMP"
   [ -n "${EV_AA_ROAD_A:-}" ]       && echo "EV_AA_ROAD_A=$EV_AA_ROAD_A"
@@ -132,8 +155,9 @@ else
   chmod 755 "$STG/ndg_inject"; chmod 644 "$STG/$SO"
   command -v chsmack >/dev/null 2>&1 && chsmack -a '*' "$STG" "$STG/$SO" >>"$L" 2>&1
   sha256sum "$STG/ndg_inject" "$STG/$SO" >>"$L" 2>&1
-  run 30 "$STG/ndg_inject" "$P" "$STG/$SO"; sleep 1
-  loaded "$P" || { mark "STOP: inject failed (AppProjection alive=$([ -d /proc/$P ] && echo yes || echo NO))"; finish 5; }
+  # stable pid + bounded retry (a vanished pid is re-resolved; another injector holding ptrace is waited for)
+  aa_inject_stable AppProjection "$STG/ndg_inject" "$STG/$SO" "${AA_INJECT_WAIT:-90}"; [ -n "$AA_IPID" ] && P=$AA_IPID
+  loaded "$P" || { mark "STOP: inject failed (AppProjection pid ${P:-none} alive=$([ -n "$P" ] && [ -d /proc/$P ] && echo yes || echo NO))"; finish 5; }
   mark "LOADED: $SO mapped into AppProjection pid $P (no restart)"
   wait_log "ARMED:|NOT validated|arm: REFUSED|arm: FAILED" 6
 fi

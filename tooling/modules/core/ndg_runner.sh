@@ -11,7 +11,7 @@
 
 # SINGLE INSTANCE: two runners = every tap runs twice + the status JSON flickers (on-car).
 RPID=/tmp/.ndg_runner.pid; OLDR=$(cat "$RPID" 2>/dev/null)
-if [ -n "$OLDR" ] && [ "$OLDR" != $$ ] && tr '\0' ' ' <"/proc/$OLDR/cmdline" 2>/dev/null | grep -q ndg_runner; then
+if [ -n "$OLDR" ] && [ "$OLDR" != $$ ] && tr '\0' ' ' 2>/dev/null <"/proc/$OLDR/cmdline" | grep -q ndg_runner; then
   echo "runner already running (pid $OLDR) - exiting"; exit 0; fi
 echo $$ > "$RPID"
 JSON="${JSON:-/tmp/.ndg_ui.json}"
@@ -42,7 +42,7 @@ at(){ stat -c %X "$1" 2>/dev/null || echo 0; }
 RS=/tmp/.ndg_runs; mkdir -p "$RS"; rm -f "$RS"/*.pid "$RS"/*.rc 2>/dev/null
 spath(){ case "$1" in u_*) echo "$PAYDIR/${1#u_}";; */*|..*) echo /nonexistent;; *.*) echo "$MODDIR/${1%%.*}/${1#*.}.sh";; *) echo /nonexistent;; esac; }   # tap -> script
 is_running(){ _p=$(cat "$RS/$1.pid" 2>/dev/null); [ -n "$_p" ] && [ -d "/proc/$_p" ]; }
-for f in "$TAPDIR"/*; do [ -f "$f" ] && at "$f" > "$ST/$(basename "$f")"; done   # baseline: taps before start don't count
+stat -c '%X %n' "$TAPDIR"/* 2>/dev/null | while read -r _a f; do [ -f "$f" ] && echo "$_a" > "$ST/${f##*/}"; done   # baseline: taps before start don't count
 RUN="idle"; RUNNING=""; CJKEYS=""; HIST=""; SPDRAW=""; UPT=0; NI=0; WJX=""
 # script list for the AppHomeScreen hub (it has no folder access of its own): [{"f":tap,"t":title,"d":desc,"h":0|1,"u":0|1},...]
 # from each script's "# MENU-TITLE:" / "# MENU-DESC:" header. modules/<module>/<action>.sh = NDG's own (tap "<module>.<action>";
@@ -195,21 +195,24 @@ while :; do
   # TAPS (b): each tapped script runs in the BACKGROUND so the data loop keeps going (on-car a
   # long 77 run froze the hub for a whole drive). Different scripts may run side by side; a tap on a script that is
   # still running is logged and ignored. $RS/<script>.pid while running, <script>.rc when it ends.
-  for f in "$TAPDIR"/*; do
-    [ -f "$f" ] || continue; scr=$(basename "$f"); now=$(at "$f"); last=$(cat "$ST/$scr" 2>/dev/null || echo 0)
-    [ "$now" -gt "$last" ] 2>/dev/null || continue
+  # ONE stat for every tap file (was basename + stat + cat per file every second: ~250 processes/s with ~80 taps, a
+  # steady CPU load on the head unit); the last atime per tap is read with the shell's own `read` (no process).
+  stat -c '%X %n' "$TAPDIR"/* 2>/dev/null > "$ST/.now"
+  while read -r now f; do
+    [ -f "$f" ] || continue; scr=${f##*/}; last=0; [ -f "$ST/$scr" ] && read -r last < "$ST/$scr"
+    [ "$now" -gt "${last:-0}" ] 2>/dev/null || continue
     lg "tap: $scr (atime $last -> $now)"
     sp=$(spath "$scr")
     if [ ! -f "$sp" ]; then RUN="error:$scr:notfound"; lg "$RUN"
     elif is_running "$scr"; then RUN="queued:$scr"; : > "$RS/$scr.again"; lg "queued: $scr is still running (pid $(cat "$RS/$scr.pid")) - runs once more when it ends"
     else
       rm -f "$RS/$scr.rc"
-      ( sh "$sp" >"${RUNLOGDIR:-$PAYDIR}/$scr.log" 2>&1; echo "done:$scr:rc=$?" > "$RS/$scr.rc" ) &
+      ( sh "$sp" >"${RUNLOGDIR:-$PAYDIR}/$scr.log" 2>&1 </dev/null; echo "done:$scr:rc=$?" > "$RS/$scr.rc" ) </dev/null &
       echo $! > "$RS/$scr.pid"; RUN="running:$scr"; lg "start: $scr (pid $!)"
     fi
     touch -m "$f" 2>/dev/null          # re-arm (matters only if strictatime mount failed -> relatime)
-    at "$f" > "$ST/$scr"
-  done
+    echo "$now" > "$ST/$scr"           # the atime seen above: a tap that lands meanwhile is picked up next loop
+  done < "$ST/.now"
   RUNNING=""
   for p in "$RS"/*.pid; do [ -f "$p" ] || continue; scr=$(basename "$p" .pid)
     if [ -f "$RS/$scr.rc" ] || ! is_running "$scr"; then

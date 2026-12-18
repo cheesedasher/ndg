@@ -1,4 +1,4 @@
-// Battery preconditioning page (module precond, both builds; sidebar PHONE › Preconditioning). Tells the car an
+// Battery preconditioning page (module precond; sidebar DRIVE › Preconditioning). Tells the car an
 // ultra-fast charger is ahead, the way the factory navigation does for a charger on the route, and counts the distance and
 // time down, so the battery warms up for fast charging. Inster only (the car's own frames); the car's "battery
 // conditioning" EV setting must be on.
@@ -6,6 +6,9 @@
 // Plan picks = settings PRECOND_MIN / PRECOND_KM / PRECOND_CONN (READ /tmp/.ndg_tap/aa/<KEY>_<v> + tap 62; 45 also reads the
 // newest pick itself). Live: /tmp/.ndg_ptimer.json (the sender, 1 Hz), /tmp/.ndg_ptimer_status (the scripts),
 // battery data from the CAN decoder (hub.c). ES5 only (Qt 5.4).
+// Also shows preconditioning that Google Maps started through Android Auto (module aa-cluster-tbt, the marked block below:
+// the relay's last line in /tmp/.ndg_cantx.json + its "stop for this route" marker) and can stop / resume it, and shows a
+// battery the car armed by itself (its own navigation) instead of "Off".
 import QtQuick 2.3
 
 Item {
@@ -40,6 +43,26 @@ Item {
             pg.readTo("/tmp/.ndg_ptimer_status", function(t) { pg.stLine = t.replace(/\s+$/, "") })
         } }
 
+    // ---- Google Maps (Android Auto) preconditioning: filled by the aa-cluster-tbt block below; empty without that module ----
+    property string mapsLine: ""            // the relay's last line ("" = none / stale)
+    property int mapsMode: 0                // the stick's choice (0 off, 1 chargers, 2 any destination)
+    property bool mapsStopped: false        // stopped for this route (RAM-only)
+    property var mapsKm: mapsLine.match(/0x558 (\d+) km (\d+) min/)
+    property bool mapsOn: mapsMode > 0 && !mapsStopped && mapsLine !== "" && mapsLine.indexOf("CANCEL") < 0 && mapsLine.indexOf("invalid") < 0
+                          && (mapsLine.indexOf("status 2") >= 0 || mapsKm !== null)
+    // >>> mod:aa-cluster-tbt
+    Timer { interval: 1000; running: pg.visible; repeat: true; triggeredOnStart: true
+        onTriggered: {
+            pg.mapsMode = pg.setting("AA_PRECOND", 0)
+            pg.readTo("/tmp/.ndg_cantx.json", function(t) { var j = null; try { j = JSON.parse(t) } catch (e) { j = null }
+                var l = ""; if (j && j.T && Date.now() / 1000 - Number(j.T) < 8 && j.mode === "nav-follow") {
+                    var a = j.last || []; for (var i = a.length - 1; i >= 0; i--) if (String(a[i]).indexOf("precond-relay") >= 0) { l = String(a[i]).replace(/^\S+ /, ""); break } }
+                pg.mapsLine = l })
+            pg.readTo("/tmp/.ndg_pc_maps_stop", function(t) { var m = String(t).match(/^PC=(\d+)/m); pg.mapsStopped = !!m; if (m) pg.mapsMode = Number(m[1]) })
+        } }
+    function mapsStopTap() { if (pg.hub) pg.hub.tap("aa-cluster-tbt.maps-precond-stop") }
+    function mapsResumeTap() { if (pg.hub) pg.hub.tap("aa-cluster-tbt.maps-precond-resume") }
+    // <<< mod:aa-cluster-tbt
     // ---- sender state: "ptimer <conn> <km> km <min> min left <s> s of <total> s" ----
     property var pm: (tj && tj.state) ? String(tj.state).match(/^ptimer (\S+) (\d+) km (\d+) min left (\d+) s of (\d+) s/) : null
     property bool running: pm !== null && tj.T && (nowS - Number(tj.T)) < 5
@@ -55,12 +78,18 @@ Item {
     function f0(v, u) { return isNaN(v) ? "--" : Math.round(v) + u }
     function mmss(s) { var m = Math.floor(s / 60), r = s % 60; return m + ":" + (r < 10 ? "0" : "") + r }
 
-    property string title: running ? (pcst === 2 ? "Battery heating" : (pcst === 1 ? "Battery armed" : "Telling the car…"))
-                         : (scr.indexOf("error") === 0 ? "Couldn't start" : (scr.indexOf("off: finished") === 0 ? "Finished" : "Off"))
-    property color tColor: running ? (pcst === 2 ? "#F0A04A" : "#5BD17A") : (scr.indexOf("error") === 0 ? "#F07A6A" : "#C9CDD2")
+    // who is preconditioning: this page's timer, Google Maps (Android Auto), or the car by itself (its own navigation)
+    property bool carOwn: !running && !mapsOn && (pcst === 1 || pcst === 2)
+    property bool active: running || mapsOn || carOwn
+    property string title: active ? (pcst === 2 ? "Battery heating" : (pcst === 1 ? "Battery armed" : "Telling the car…"))
+                         : (scr.indexOf("error") === 0 ? "Couldn't start" : (scr.indexOf("off: finished") === 0 ? "Finished" : (mapsStopped ? "Stopped" : "Off")))
+    property color tColor: active ? (pcst === 2 ? "#F0A04A" : "#5BD17A") : (scr.indexOf("error") === 0 ? "#F07A6A" : (mapsStopped ? "#D9A441" : "#C9CDD2"))
     property string sub: running ? ("Charger " + pm[2] + " km · " + pm[3] + " min ahead, counting down")
+                       : (mapsOn ? ("Started by Google Maps" + (mapsKm ? ": charger " + mapsKm[1] + " km · " + mapsKm[2] + " min ahead" : " for a charger on the route"))
+                       : (carOwn ? "Started by the car itself (its own navigation), not by NDG"
+                       : (mapsStopped ? "Google Maps preconditioning stopped for this route · Resume lets it carry on"
                        : (scr.indexOf("error") === 0 ? scr.replace(/^error: /, "")
-                       : "Start about 15-30 min before a fast charger; the car's battery conditioning must be on")
+                       : "Start about 15-30 min before a fast charger; the car's battery conditioning must be on"))))
     property int pMin: setting("PRECOND_MIN", 15)
     property int pKm: setting("PRECOND_KM", 0)
     property int pConn: setting("PRECOND_CONN", 3)
@@ -71,16 +100,16 @@ Item {
 
     // ---------------- status + countdown ----------------
     NdgCard {
-        id: sc; x: 0; y: 52; width: 560; height: pg.height - 52 - 30; title: "Preconditioning"; note: pg.running ? ["", "AC", "DC", "ultra-fast"][["none","AC","DC","ultra"].indexOf(pg.pm[1])] + " charger" : ""
-        accent: pg.running
-        help: "The car only warms the battery when its navigation says a fast charger is coming up. This does the same: it sends the factory 'charger on route' message (0x227, ultra-fast) and then the distance and time to it (0x558) every 5 s, counting both down to zero over the time you pick. At zero, on Stop, or when the stick is pulled it sends the factory cancel. It runs while you drive. Inster only. Needs the car's battery-conditioning setting on. Every message is logged to the stick (PRECOND_<time>.log)."
+        id: sc; x: 0; y: 52; width: 560; height: pg.height - 52 - 30; title: "Preconditioning"; note: pg.running ? ["", "AC", "DC", "ultra-fast"][["none","AC","DC","ultra"].indexOf(pg.pm[1])] + " charger" : (pg.mapsOn ? "from Google Maps" : (pg.carOwn ? "car's own navigation" : ""))
+        accent: pg.active
+        help: "The car only warms the battery when its navigation says a fast charger is coming up. This does the same: it sends the factory 'charger on route' message (0x227, ultra-fast) and then the distance and time to it (0x558) every 5 s, counting both down to zero over the time you pick. At zero, on Stop, or when the stick is pulled it sends the factory cancel. It runs while you drive. Inster only. When Google Maps (Android Auto page › Battery preconditioning from Google Maps) is warming the battery for a charger on your route, this page shows it and Stop ends it for this route (Maps comes back with the next route, or with Resume); Start here overrides Maps with your own plan. Needs the car's battery-conditioning setting on. Every message is logged to the stick (PRECOND_<time>.log)."
         Row { x: 0; y: 0; spacing: 8; width: parent.width
             Text { id: stT; color: pg.tColor; font.family: "HKMC_FONT_B"; font.pixelSize: 28; text: pg.title; width: Math.min(implicitWidth, parent.width - 40); elide: Text.ElideRight }
             NdgProv { anchors.verticalCenter: stT.verticalCenter; glyph: "i"; visible: pg.stLine !== "" || pg.lastLine !== ""; info: "Script: " + pg.stLine + (pg.lastLine !== "" ? "\nSender: " + pg.lastLine : "") } }
         Text { x: 0; y: 38; width: parent.width; elide: Text.ElideRight; color: "#8A8F96"; font.family: "HKMC_FONT_R"; font.pixelSize: 17; text: pg.sub }
         Canvas {
             id: ring; x: (parent.width - 250) / 2; y: 72; width: 250; height: 250
-            property real frac: pg.running && pg.totS > 0 ? pg.leftS / pg.totS : 0
+            property real frac: pg.running && pg.totS > 0 ? pg.leftS / pg.totS : (pg.mapsOn || pg.carOwn ? 1 : 0)
             onFracChanged: requestPaint()
             onPaint: {
                 var c = getContext("2d"); c.reset(); var cx = width / 2, cy = height / 2, r = 108
@@ -89,18 +118,28 @@ Item {
                     c.beginPath(); c.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * ring.frac, false); c.stroke() }
             }
             Column { anchors.centerIn: parent
-                Text { anchors.horizontalCenter: parent.horizontalCenter; color: "#F4F5F6"; font.family: "HKMC_FONT_B"; font.pixelSize: 54; text: pg.running ? pg.mmss(pg.leftS) : "--:--" }
+                Text { anchors.horizontalCenter: parent.horizontalCenter; color: "#F4F5F6"; font.family: "HKMC_FONT_B"; font.pixelSize: 54
+                       text: pg.running ? pg.mmss(pg.leftS) : (pg.mapsOn && pg.mapsKm ? pg.mapsKm[2] + " min" : (pg.carOwn ? "on" : "--:--")) }
                 Text { anchors.horizontalCenter: parent.horizontalCenter; color: "#8A8F96"; font.family: "HKMC_FONT_R"; font.pixelSize: 18
-                       text: pg.running ? ("of " + Math.round(pg.totS / 60) + " min") : (pg.pMin + " min planned") } } }
+                       text: pg.running ? ("of " + Math.round(pg.totS / 60) + " min") : (pg.mapsOn ? "to the charger (Maps)" : (pg.carOwn ? "by the car" : pg.pMin + " min planned")) } } }
         Row { x: 0; y: 340; spacing: 12
             Rectangle { width: 230; height: 52; radius: 26; color: goMa.pressed ? "#2E5E3A" : "#1F3626"; border.color: "#4CAF62"
                 Text { anchors.centerIn: parent; text: pg.running ? "Update plan" : "Start"; color: "#E6F4EA"; font.family: "HKMC_FONT_R"; font.pixelSize: 22 }
                 MouseArea { id: goMa; anchors.fill: parent; onClicked: if (pg.hub) pg.hub.tap("precond.start") } }
-            Rectangle { width: 230; height: 52; radius: 26; color: stMa.pressed ? "#5A2A26" : "#3A1E1E"; border.color: "#B0503F"; opacity: pg.running ? 1 : 0.5
-                Text { anchors.centerIn: parent; text: "Stop"; color: "#F4D8D2"; font.family: "HKMC_FONT_R"; font.pixelSize: 22 }
-                MouseArea { id: stMa; anchors.fill: parent; onClicked: if (pg.hub) pg.hub.tap("precond.stop") } } }
+            // Stop: this page's timer; else Google Maps' preconditioning (for this route); Resume undoes that
+            Rectangle { property bool resume: !pg.running && pg.mapsStopped
+                        width: 230; height: 52; radius: 26; color: resume ? (stMa.pressed ? "#2E5E3A" : "#1F3626") : (stMa.pressed ? "#5A2A26" : "#3A1E1E")
+                        border.color: resume ? "#4CAF62" : "#B0503F"; opacity: pg.running || pg.mapsOn || resume ? 1 : 0.5
+                Text { anchors.centerIn: parent; text: parent.resume ? "Resume Maps" : "Stop"; color: parent.resume ? "#E6F4EA" : "#F4D8D2"; font.family: "HKMC_FONT_R"; font.pixelSize: 22 }
+                MouseArea { id: stMa; anchors.fill: parent
+                            onClicked: { if (!pg.hub) return
+                                         if (pg.running) pg.hub.tap("precond.stop")
+                                         else if (parent.resume) pg.mapsResumeTap()
+                                         else if (pg.mapsOn) pg.mapsStopTap() } } } }
         Text { x: 0; y: 404; width: parent.width; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight; color: "#6B7077"; font.family: "HKMC_FONT_R"; font.pixelSize: 15
-               text: "Runs while you drive. Stops by itself at zero, with Stop, or when the stick is pulled." }
+               text: pg.mapsOn ? "Stop ends Google Maps' preconditioning for this route; it comes back with the next route."
+                   : (pg.carOwn ? "The car's own navigation started this: end its route guidance to stop it."
+                   : "Runs while you drive. Stops by itself at zero, with Stop, or when the stick is pulled.") }
     }
 
     // ---------------- plan ----------------

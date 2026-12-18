@@ -1,0 +1,25 @@
+NDG - licences and sources of what is on this stick
+====================================================
+
+NDG itself (scripts, QML pages, and our C / Rust programs in bin/) is free software under the GNU General Public
+License, version 3 or later (GPL-3.0.txt). Source: the NDG repository on GitHub (each build's version is in
+ndg-build.conf). It comes with NO WARRANTY.
+
+Bundled third-party programs keep their own licences:
+
+- BusyBox (bin/busybox) - GPL-2.0 (GPL-2.0.txt). Built unmodified from the upstream release tarball
+  (third_party/fetch_busybox.sh in the NDG repository names the exact version and checksum); the corresponding source
+  is published with each NDG release and CI run ("busybox-gpl-source").
+- Dropbear SSH (bin/dropbear*) - MIT-style licence, see https://github.com/mkj/dropbear/blob/master/LICENSE. Built
+  from the upstream tarball with one documented patch (third_party/build_dropbear.sh).
+- tcpdump / libpcap (bin/tcpdump) - BSD licence, see https://www.tcpdump.org/license.html.
+- iap2bt (bin/iap2bt, wireless CarPlay, when present) - GPL-3.0-or-later. Based on LIVI by Lasse Heitgres
+  (https://github.com/f-io/LIVI), via the ioniq5-mods iap2-bridge share as vendored in
+  https://github.com/LocalPaperAI/addioCable-HyundaiCarplay, with NDG changes.
+- libcpaac.so (bin/libcpaac.so, wireless CarPlay media audio / Siri / calls, when present) - GPL-3.0-or-later, from the
+  same ioniq5-mods / addioCable sources. It contains Opus 1.6.1 (https://opus-codec.org/, BSD 3-clause; copyright
+  Xiph.Org Foundation, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark
+  Borgerding, Erik de Castro Lopo and others; see COPYING in the opus-1.6.1 release tarball).
+
+To get the exact source of any GPL binary on this stick, see the repository above, or ask the maintainer through
+its issue tracker.

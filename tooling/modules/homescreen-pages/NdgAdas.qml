@@ -39,7 +39,9 @@ Item {
     function onoff(v, on, off) { return v === undefined ? "--" : (v ? on : off) }
 
     Text { x: 0; y: 0; text: "ADAS"; color: "#F4F5F6"; font.family: "HKMC_FONT_B"; font.pixelSize: 34 }
-    Text { x: 110; y: 12; text: pg.lbl("Smart Cruise · lane assist · history (can1, 10 Hz, receive-only)"); color: "#A3A8AE"; font.family: "HKMC_FONT_R"; font.pixelSize: 20 }
+    // fast CAN data never seen on this car (hub.fastNote(), ndg_canrx FAST_SEEN 0): the subtitle becomes a short amber note
+    Text { x: 110; y: 12; width: pg.width - 420 - 110 - 12; elide: Text.ElideRight; property string fn: pg.hub ? pg.hub.fastNote() : ""
+           text: fn !== "" ? fn : pg.lbl("Smart Cruise · lane assist · history (can1, 10 Hz, receive-only)"); color: fn !== "" ? "#D9A441" : "#A3A8AE"; font.family: "HKMC_FONT_R"; font.pixelSize: fn !== "" ? 18 : 20 }
     NdgTabRow { x: pg.width - 420; y: 4; tabs: ["Overview", "All signals"]; current: pg.tab; pillW: 200; onPicked: pg.tab = i }
     // ---------------- tab 1: all signals ----------------
     Flickable {

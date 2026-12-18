@@ -40,6 +40,13 @@ cycling, battery heater | chiller side by side, the pump and coolant temperature
 **Round 3:** regen "Auto" is not visible on the buses (FIELDS.md); level 0 shows as "0 / Auto". The Battery page has a
 Battery | Motor gauge switch and a charge-curve reference toggle. EV-model capacity now 49 kWh (FIELDS.md "Capacity").
 
+**Buses + recording:** every CAN interface present is opened (sysfs type 280, or a `canN` name; up to 8; `canN` keeps index
+N, other names take 2..7), with CAN FD receive on. Only can0/can1 are decoded; the others are recorded and shown in the explorer
+(`BN` names, `FDN` FD frames, `ML` max payload per bus). Recording lines carry `F<len>` for FD frames. Frames wait
+`NDG_RECHOLD_MS` (2 s) before they are written so the privacy scan can blank them: 0x515-0x517 and any ID that carries
+VIN-shaped text are written as 00 (`NDG_LOG_RAW=1` keeps them). The recording notes bus idle / active and a per-bus summary
+every 5 min, and is fsynced after open and every 10 s (Oldcustard). SIGTERM closes it cleanly.
+
 **Sources:** with no `/tmp/.ndg_src.conf` the can1 sources are the default (climate can1 0x5F5/0x5F6, speed 0x4F1;
 range/odometer can0). `42`/`43` still write the file by hand.
 
